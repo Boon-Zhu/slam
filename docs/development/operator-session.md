@@ -40,3 +40,35 @@ ros2 run dogzilla_operator operatorctl --session /tmp/dogzilla-console disconnec
 D 针对每一份入口输入发出一次性挑战。浏览器回答当时的完整两槽输入，CLI 另带原始硬截止。D 根据自身单调时钟核算有效期，对 C 的 INPUT 挑战传递更短的剩余期限。三方会话包含 D/C/A 启动身份。ROS 状态过期、会话已更换或绑定被拒后，重新申请控制权并从中性输入开始。A 单独上报失联时展示 `A_REPORT_STALE`；正式运动就绪仍取决于 C 的保护状态。后方告警通过 `ack_rear 事件UUID`，雷达降级通过 `confirm_radar 故障UUID 现场授权UUID`。可从状态中的 `service_result` 核查最近一次服务受理结果，执行结果查命令及回执。
 
 C 对每次有效 STOP_OPERATION 生成唯一 STOP_ALL 命令 ID。按 RFC 4122 URL 命名空间对 UTF-8 字符串 `urn:dogzilla:operator-stop:` 加事件 UUID 的小写标准连字符表示计算 UUIDv5。同一事件重试复用同一结果。共享向量的事件为 `00000000-0000-4000-8000-000000000001`，命令为 `7e3d7c8d-8e87-5cba-9da8-b427e9bd5b2b`。
+
+## 电脑接收俯视 RTMP 并按帧操作
+
+在接收视频的电脑上运行 D，使解码、输入截止和停止回执接收使用同一单调时钟。正式模式的 D 需能在 ROS 图中访问 C/A。接收电脑安装 FFmpeg，并以 `--rtmp-listen rtmp://电脑本地地址:端口/live/overhead` 启动监听，相机向该地址发布。一次只连接一个可信现场视频源。端到端回环测试可在电脑上用 FFmpeg 合成画面，命令见 `test_observation_rtmp.py`。
+
+真实 CLI 运动需显式提供 `--cli-max-duration-ms`。图像模式另需 `--capture-delay-ms` 与 `--image-max-age-ms`。前者是现场已核实的拍摄到 D 完整取得该帧的**最坏延迟上界**，要覆盖相机缓存、传输、连接初期积压、解码和本机调度。相对媒体时间戳、文件修改时间或一次平均延迟都不足以设定上界。后者是允许依据该图动作的最长年龄。缺少可核实的上界时保持图像模式未就绪。以下示例中的数值只用于本机合成视频和模拟 C/A。
+
+```bash
+ros2 run dogzilla_operator operator_session --simulate \
+  --rtmp-listen rtmp://127.0.0.1:1935/live/overhead \
+  --capture-delay-ms 100 --image-max-age-ms 10000 --cli-max-duration-ms 500
+# 第二个终端提供测试画面
+ffmpeg -re -f lavfi -i testsrc2=size=320x240:rate=10 -an -c:v flv -g 1 \
+  -f flv rtmp://127.0.0.1:1935/live/overhead
+```
+
+在第三个终端建立依赖图像的 CLI 连接。先取得控制权，再取一张 JPEG。打开输出文件核对实际画面，读取同一次命令结果的 `observation_id`。每次观察选择新的文件名，避免覆盖此前证据。
+
+```bash
+ros2 run dogzilla_operator operatorctl --session /tmp/dogzilla-image connect --observation-mode image
+ros2 run dogzilla_operator operatorctl --session /tmp/dogzilla-image claim
+ros2 run dogzilla_operator operatorctl --session /tmp/dogzilla-image observe --output first.jpg
+ros2 run dogzilla_operator operatorctl --session /tmp/dogzilla-image move \
+  --observation-id "$FRAME_ID" --translation forward_low --duration-ms 100
+ros2 run dogzilla_operator operatorctl --session /tmp/dogzilla-image observe --output after-stop.jpg
+```
+
+`observe` 返回文件绝对路径、帧 ID、拍摄时间下界、解码时刻和到期时刻。动作期间允许同一帧、同一操作、同一方向的短租约刷新。截止取原始动作时长、源新鲜度和该帧剩余寿命中的最短者。重复读取同一张已解码的图会得到原帧 ID。动作结束后，D 按本次匹配的四轴 WRITTEN 回执首次到达 D 的时刻建立停止边界。只有拍摄下界严格晚于它的帧可用于下一次动作。现场机械停稳仍需独立观察。
+
+断流或帧过期会撤销操作、请求全停并上报 `IMAGE_STALE`。解码器重连后，重新运行 `observe` 并明确发起下一次 `move`。若 C/A 重启导致图像会话重绑，先在新绑定上显式 `stop` 并取得匹配回执。配置缺失、回执待核或尚未取得停后画面时，仍可查询状态和请求停止。直接观察人员可使用自己的浏览器或 CLI 走正常全停交接。
+
+雷达降级由直接观察的持权人确认。图像 CLI 不具备代交授权能力。现场浏览器明确确认或人员运行 `confirm_radar 故障UUID 现场授权UUID` 时，D 为当前绑定、当前故障签发限时一次性确认请求，核对后记录持权人、会话、故障、授权和事件 ID。`last_radar_authorization` 与 D 日志用于查询提交证据。C 的受理结果、许可剩余时间由原状态字段报告。

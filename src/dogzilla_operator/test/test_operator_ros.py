@@ -45,7 +45,7 @@ def test_bound_cli_input_and_confirmed_stop_cross_generated_ros_interfaces(
     peer = rclpy.create_node("protection_fixture", namespace=ns)
     node = rclpy.create_node("operator_fixture", namespace=ns)
     link = RosProtection(node, 1000, 200)
-    session = OperatorSession(link, monotonic_ns, 500, 500, 1)
+    session = OperatorSession(link, monotonic_ns, 500, 500, 1, cli_max_duration_ms=1000)
     link.attach(session)
     executor = SingleThreadedExecutor()
     executor.add_node(node)
@@ -174,7 +174,9 @@ def test_operator_watchdog_runs_when_ros_simulation_time_is_paused():
     )
     try:
         link = SimulatedProtection()
-        session = OperatorSession(link, monotonic_ns, 100, 100, 1)
+        session = OperatorSession(
+            link, monotonic_ns, 100, 100, 1, cli_max_duration_ms=1000
+        )
         cli = session.call("connect", "", {"interface": "cli"})["token"]
         session.call("claim", cli, {})
         for target in ("", "forward_low"):
