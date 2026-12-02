@@ -67,6 +67,8 @@ class Vendor(Protocol):
     def read_yaw(self) -> object: ...
     def read_imu_raw(self) -> object: ...
     def move_x(self, value: int) -> None: ...
+    def move_y(self, value: int) -> None: ...
+    def mark_time(self, value: int) -> None: ...
     def turn(self, value: int) -> None: ...
     def stop(self) -> None: ...
 
@@ -443,6 +445,29 @@ class VendorAdapter:
                 f"command_error:{type(exc).__name__}:{exc}", tuple(self._trace.chunks)
             ) from exc
         return tuple(self._trace.chunks)
+
+    def write_axis(self, axis: str, value: int) -> tuple[SerialChunk, ...]:
+        """One vendor call, preserving the request and serial write count."""
+        limits = {
+            "x": (-20, 20),
+            "y": (-18, 18),
+            "mark_time": (0, 35),
+            "turn": (-70, 70),
+        }
+        if (
+            axis not in limits
+            or type(value) is not int
+            or not limits[axis][0] <= value <= limits[axis][1]
+            or (axis == "mark_time" and 0 < value < 10)
+        ):
+            raise ValueError("invalid_motion_axis")
+        method = {
+            "x": self._vendor.move_x,
+            "y": self._vendor.move_y,
+            "mark_time": self._vendor.mark_time,
+            "turn": self._vendor.turn,
+        }[axis]
+        return self._command(lambda: method(value))
 
     def move(self, action: str, magnitude: int) -> tuple[SerialChunk, ...]:
         if type(magnitude) is not int:
