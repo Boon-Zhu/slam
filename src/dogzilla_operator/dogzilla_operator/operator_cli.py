@@ -1,0 +1,127 @@
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+from time import monotonic, sleep
+from urllib.request import Request, urlopen
+
+from .link import NIL, Record
+
+
+class OperatorClient:
+    def __init__(self, base_url: str, token: str | None = None):
+        self.base_url = base_url.rstrip("/")
+        self.token = token
+
+    def connect(self, interface: str = "cli") -> Record:
+        result = self.call("connect", interface=interface)
+        self.token = result["token"]
+        return result
+
+    def call(self, action: str, **data: object) -> Record:
+        request = Request(
+            self.base_url + "/api/" + action,
+            json.dumps(data).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": "Bearer " + (self.token or ""),
+            },
+        )
+        with urlopen(request, timeout=2) as response:
+            return json.load(response)
+
+    def timed_move(self, translation: str, rotation: str, duration_ms: int) -> Record:
+        if duration_ms <= 0 or not (translation or rotation):
+            return {"ok": False, "reason": "POSITIVE_DURATION_AND_TARGET_REQUIRED"}
+
+        def submit(translation: str, rotation: str, remaining_ms: int) -> Record:
+            challenge = self.call("challenge")
+            if not challenge["ok"]:
+                return challenge
+            return self.call(
+                "input",
+                challenge=challenge["challenge"],
+                translation=translation,
+                rotation=rotation,
+                duration_ms=duration_ms,
+                remaining_ms=remaining_ms,
+            )
+
+        status = self.call("status")
+        if status.get("operation_id") != NIL:
+            return {"ok": False, "reason": "OPERATION_IN_PROGRESS"}
+        neutral = submit("", "", duration_ms)
+        if not neutral["ok"]:
+            return neutral
+        end = monotonic() + duration_ms / 1000
+        operation = NIL
+        try:
+            while (remaining := int((end - monotonic()) * 1000)) > 0:
+                result = submit(translation, rotation, remaining)
+                if not result["ok"]:
+                    return result
+                operation = result["operation_id"]
+                sleep(min(result["refresh_ms"] / 1000, max(0, end - monotonic())))
+        finally:
+            if operation != NIL:
+                self.call("finish", operation_id=operation)
+        return dict(
+            self.call("status"), completed_operation=operation, ok=operation != NIL
+        )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="DOGZILLA 结构化操作入口")
+    parser.add_argument("--url", default="http://127.0.0.1:8765")
+    parser.add_argument(
+        "--session", type=Path, required=True, help="此操作入口专用的连接令牌文件"
+    )
+    sub = parser.add_subparsers(dest="action", required=True)
+    for action in ("connect", "claim", "status", "stop", "disconnect"):
+        sub.add_parser(action)
+    sub.add_parser("settled").add_argument("command_id")
+    sub.add_parser("ack_rear").add_argument("alert_id")
+    radar = sub.add_parser("confirm_radar")
+    radar.add_argument("alert_id")
+    radar.add_argument("human_authorization_id")
+    move = sub.add_parser("move")
+    move.add_argument("--translation", default="")
+    move.add_argument("--rotation", default="")
+    move.add_argument("--duration-ms", type=int, required=True)
+    args = parser.parse_args(argv)
+    try:
+        if args.action == "connect":
+            # Exclusive creation prevents one terminal from replacing another owner's token.
+            fd = os.open(args.session, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                client = OperatorClient(args.url)
+                result = client.connect()
+                with os.fdopen(fd, "w") as stream:
+                    stream.write(result.pop("token"))
+            except BaseException:
+                args.session.unlink(missing_ok=True)
+                raise
+        else:
+            client = OperatorClient(args.url, args.session.read_text().strip())
+            if args.action == "move":
+                result = client.timed_move(
+                    args.translation, args.rotation, args.duration_ms
+                )
+            else:
+                payload = {
+                    key: value
+                    for key, value in vars(args).items()
+                    if key in ("command_id", "alert_id", "human_authorization_id")
+                }
+                result = client.call(args.action, **payload)
+            if args.action == "disconnect" and result["ok"]:
+                args.session.unlink()
+    except (OSError, ValueError, KeyError, KeyboardInterrupt) as exc:
+        result = {"ok": False, "reason": type(exc).__name__, "detail": str(exc)}
+    print(json.dumps(result, ensure_ascii=False))
+    return 0 if result["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

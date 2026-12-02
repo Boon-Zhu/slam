@@ -1,0 +1,16 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DOGZILLA 现场操作台</title>
+<style>
+body{font:1rem system-ui,sans-serif;background:#f5f7f5;color:#152922;max-width:50rem;margin:3rem auto;padding:0 1rem}
+h1{font-size:1.65rem}button{background:white;color:inherit;border:1px solid #64766d;border-radius:.35rem;padding:.65rem .9rem;margin:.2rem}
+#stop{background:#a62825;color:white}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:white;padding:1rem}kbd{display:inline-block;padding:.2rem .45rem;border:1px solid #aaa}kbd.active{background:#225c48;color:white}
+</style>
+<h1>DOGZILLA 现场操作台</h1>
+<p id="connection" role="status">正在连接</p>
+<p id="ready"></p><p id="reason" role="alert"></p>
+<button id="claim">申请控制权</button><button id="stop">全停</button><button id="settled" hidden>现场已观察到停稳</button>
+<p>按住方向键平移，A / D 转向。松开或切换窗口会撤销操作。</p>
+<p id="keys"><kbd data-key="ArrowUp">↑</kbd> <kbd data-key="ArrowDown">↓</kbd> <kbd data-key="ArrowLeft">←</kbd> <kbd data-key="ArrowRight">→</kbd> <kbd data-key="KeyA">A</kbd> <kbd data-key="KeyD">D</kbd></p>
+<button id="rear" hidden>距离后方障碍物太近，请确认</button><button id="radar" hidden>现场授权本次雷达降级</button>
+<details><summary>命令、逐轴回执及限制</summary><pre id="details"></pre></details>
+<script src="/operator.js"></script></html>
