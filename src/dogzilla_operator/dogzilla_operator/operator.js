@@ -1,0 +1,119 @@
+"use strict";
+const $ = id => document.getElementById(id);
+const down = new Set();
+const keys = [...document.querySelectorAll("[data-key]")];
+const nil = "00000000-0000-0000-0000-000000000000";
+let token = "", status = {}, blocked = true, busy = false, timer, generation = 0;
+async function api(action, data = {}) {
+  const response = await fetch("/api/" + action, {
+    method: "POST", cache: "no-store", headers: {"Content-Type": "application/json", Authorization: "Bearer " + token},
+    body: JSON.stringify(data), signal: AbortSignal.timeout(2000)
+  });
+  if (!response.ok) throw Error("HTTP " + response.status);
+  return response.json();
+}
+function paint() {
+  $("connection").textContent = "本入口 " + status.connection + "　持权入口 " + (status.owner || "无");
+  $("ready").textContent = status.ready ? "控制链就绪" : "控制链未就绪";
+  $("reason").textContent = [status.reason, ...(status.alerts || []).map(a => a.code + " " + a.note),
+    ...(status.active_holds || []).map(a => a.code)].join("　");
+  $("settled").hidden = !status.stop?.written || Boolean(status.stop?.observed_by);
+  $("rear").hidden = !status.pending_rear_ack || status.pending_rear_ack === nil;
+  $("radar").hidden = !status.radar_fault_id || status.radar_fault_id === nil;
+  keys.forEach(k => k.classList.toggle("active", down.has(k.dataset.key) &&
+    !(k.dataset.key === "ArrowUp" && status.hide_forward_key) && !blocked));
+  $("details").textContent = JSON.stringify(status, null, 2);
+}
+function forget() {
+  blocked = true;
+  generation++;
+  down.clear();
+  keys.forEach(k => k.classList.remove("active"));
+}
+function fail(error) {
+  forget();
+  token = "";
+  status = {};
+  $("connection").textContent = "连接中断，恢复后请重新申请控制权";
+  $("reason").textContent = String(error);
+}
+function snapshot() {
+  const x = Number(down.has("ArrowUp")) - Number(down.has("ArrowDown"));
+  const y = Number(down.has("ArrowLeft")) - Number(down.has("ArrowRight"));
+  const turn = Number(down.has("KeyA")) - Number(down.has("KeyD"));
+  const translation = [x > 0 ? "forward" : x < 0 ? "backward" : "",
+    y > 0 ? "left" : y < 0 ? "right" : ""].filter(Boolean).join("_");
+  return {translation: translation && translation + "_low",
+          rotation: turn > 0 ? "turn_left_low" : turn < 0 ? "turn_right_low" : ""};
+}
+async function poll() {
+  if (busy) return;
+  busy = true;
+  try {
+    if (!token) token = (await api("connect", {interface: "browser"})).token;
+    status = await api("status");
+    if (!status.ok) throw Error(status.reason);
+    if (status.connection === status.owner && status.ready && document.hasFocus() && !document.hidden) {
+      const revision = generation;
+      const c = await api("challenge");
+      if (c.ok && revision === generation && document.hasFocus() && !document.hidden) {
+        const targets = snapshot();
+        if (!blocked || (!down.size)) {
+          const result = await api("input", {...targets, challenge: c.challenge, remaining_ms: c.window_ms});
+          if (result.ok) {
+            status = result;
+            if (revision === generation && !down.size) blocked = false;
+          } else {
+            blocked = true;
+            $("reason").textContent = result.reason;
+          }
+        }
+      }
+    } else blocked = true;
+    paint();
+  } catch(error) { fail(error); }
+  finally {
+    busy = false;
+    clearTimeout(timer);
+    timer = setTimeout(poll, Math.max(1, status.refresh_ms || 200));
+  }
+}
+async function act(action, data = {}) {
+  try {
+    const result = await api(action, data);
+    if (!result.ok) $("reason").textContent = result.reason;
+    if (result.session) { status = result; paint(); }
+  } catch(error) { fail(error); }
+}
+$("claim").onclick = () => act("claim");
+$("stop").onclick = () => { forget(); act("stop"); };
+$("settled").onclick = () => act("settled", {command_id: status.stop.command_id});
+$("rear").onclick = () => act("ack_rear", {alert_id: status.pending_rear_ack});
+$("radar").onclick = () => {
+  if (confirm("已现场确认雷达故障，并授权本次降级操作？"))
+    act("confirm_radar", {alert_id: status.radar_fault_id, human_authorization_id: crypto.randomUUID()});
+};
+function loseFocus() {
+  forget();
+  if (status.owner && status.owner === status.connection) act("blur");
+}
+window.addEventListener("blur", loseFocus);
+document.addEventListener("visibilitychange", () => { if (document.hidden) loseFocus(); });
+window.addEventListener("pagehide", loseFocus);
+function keyCode(e) {
+  return e.code || ({a: "KeyA", A: "KeyA", d: "KeyD", D: "KeyD"}[e.key] || e.key);
+}
+window.addEventListener("keydown", e => {
+  const code = keyCode(e);
+  if (!keys.some(k => k.dataset.key === code)) return;
+  e.preventDefault();
+  if (!e.repeat && !blocked) { down.add(code); poll(); }
+});
+window.addEventListener("keyup", e => {
+  if (down.delete(keyCode(e))) {
+    generation++;
+    if (!down.size) act("release");
+    poll();
+  }
+});
+poll();
