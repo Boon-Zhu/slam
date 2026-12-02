@@ -1,9 +1,10 @@
 import argparse
 import logging
 import shutil
+import signal
 import sys
 from collections.abc import Callable
-from threading import Thread
+from threading import Event, Thread
 from time import monotonic_ns
 from typing import Any
 
@@ -107,11 +108,13 @@ def main(argv: list[str] | None = None) -> None:
         )
     else:
         import rclpy
+        from rclpy.signals import SignalHandlerOptions
 
         from .ros_link import RosProtection
 
         ros = rclpy
-        ros.init(args=ros_args)
+        # Leave the context valid while Python unwinds an interrupted DDS callback.
+        ros.init(args=ros_args, signal_handler_options=SignalHandlerOptions.NO)
         node = ros.create_node("operator_session")
         protected = RosProtection(node, status, retry)
         session = OperatorSession(
@@ -130,17 +133,37 @@ def main(argv: list[str] | None = None) -> None:
         f"D {'SIMULATED' if args.simulate else 'ROS'} http://127.0.0.1:{http.server_port}",
         flush=True,
     )
+    stopping = Event()
+    previous = {
+        sig: signal.signal(sig, lambda _sig, _frame: stopping.set())
+        for sig in (signal.SIGTERM, signal.SIGINT)
+    }
     try:
         if ros:
-            ros.spin(node)
+            from rclpy.executors import (
+                ExternalShutdownException,
+                SingleThreadedExecutor,
+            )
+
+            executor = SingleThreadedExecutor()
+            executor.add_node(node)
+            try:
+                while ros.ok() and not stopping.is_set():
+                    executor.spin_once(timeout_sec=0.05)
+            except ExternalShutdownException:
+                pass
+            finally:
+                executor.shutdown()
         else:
-            while http_thread.is_alive():
+            while http_thread.is_alive() and not stopping.is_set():
                 http_thread.join(timeout=min(window, source) / 4000)
                 with session.lock:
                     link.consume(session.input_snapshot())
     except KeyboardInterrupt:
         pass
     finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
         if receiver is not None:
             receiver.close()
         http.shutdown()

@@ -360,6 +360,7 @@ class OperatorSession:
                 self.clock() >= self.deadline_ns
                 or self.needs_rebind
                 or not state.ready
+                or state.pending_rear_ack != NIL
                 or state.session != self.binding
             ):
                 self._stop(self.binding["owner_id"])
@@ -484,6 +485,7 @@ class OperatorSession:
             or image_unconfigured
             or self.needs_rebind
             or self.candidate
+            or state.pending_rear_ack != NIL
             or self.holds
             or (self.stop_record and not self.stop_record["written"])
         )
@@ -503,6 +505,7 @@ class OperatorSession:
             "pending_rear_ack": state.pending_rear_ack,
             "command": state.command,
             "receipt": state.receipt,
+            "device_stop": state.device_stop,
             "reporting": state.reporting,
             "service_result": state.service_result,
             "radar_fault_id": state.radar_fault_id,

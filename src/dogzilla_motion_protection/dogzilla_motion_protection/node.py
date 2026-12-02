@@ -1,8 +1,10 @@
 """ROS 2 Humble transport for the motion protection receiver."""
 
 import math
+import signal
 from collections.abc import Callable
 from dataclasses import fields
+from threading import Event
 from time import monotonic_ns
 from typing import Any
 
@@ -20,9 +22,11 @@ from dogzilla_interfaces.msg import (
 from dogzilla_interfaces.srv import BindMotionSession, OperatorEvent
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.clock import Clock, ClockType
+from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.serialization import serialize_message
+from rclpy.signals import SignalHandlerOptions
 from rclpy.time import Time
 from sensor_msgs.msg import LaserScan
 from tf2_ros import Buffer, TransformException, TransformListener
@@ -105,12 +109,18 @@ class ProtectionNode(Node):
         self.create_timer(
             period_ms / 1000, self._tick, clock=Clock(clock_type=ClockType.STEADY_TIME)
         )
-        self.status_pub.publish(self.core.status())
+        self.status_pub.publish(self._status())
+
+    def _status(self) -> MotionStatus:
+        state = self.core.status()
+        if not self.device.service_is_ready():
+            state.bind_token = NIL
+        return state
 
     def _update(self, callback: Callable[[Any], None]) -> Callable[[Any], None]:
         def receive(msg: Any) -> None:
             callback(msg)
-            self.status_pub.publish(self.core.status())
+            self.status_pub.publish(self._status())
 
         return receive
 
@@ -216,7 +226,7 @@ class ProtectionNode(Node):
     ) -> OperatorEvent.Response:
         res.event_id = req.event_id
         res.accepted, res.reason = self.core.event(req)
-        self.status_pub.publish(self.core.status())
+        self.status_pub.publish(self._status())
         return res
 
     def _scan(self, msg: LaserScan) -> None:
@@ -261,7 +271,7 @@ class ProtectionNode(Node):
         if now < self.next_challenge:
             return
         self.next_challenge = now + max(1, self.cfg.challenge_period_ms or 100) * MS
-        status = self.core.status()
+        status = self._status()
         self.status_pub.publish(status)
         if status.session.session_id != NIL and self.cfg.valid():
             self.input_pub.publish(self.core.challenge(MotionChallenge.INPUT))
@@ -272,11 +282,24 @@ class ProtectionNode(Node):
 
 
 def main(args: list[str] | None = None) -> None:
-    rclpy.init(args=args)
+    rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
     node = ProtectionNode()
+    executor = SingleThreadedExecutor()
+    executor.add_node(node)
+    stopping = Event()
+    previous = {
+        sig: signal.signal(sig, lambda _sig, _frame: stopping.set())
+        for sig in (signal.SIGTERM, signal.SIGINT)
+    }
     try:
-        rclpy.spin(node)
+        while rclpy.ok() and not stopping.is_set():
+            executor.spin_once(timeout_sec=0.05)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
     finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        executor.shutdown()
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

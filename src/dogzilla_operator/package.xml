@@ -10,5 +10,11 @@
   <exec_depend>rosidl_runtime_py</exec_depend>
   <exec_depend>dogzilla_interfaces</exec_depend>
   <test_depend>python3-pytest</test_depend>
+  <test_depend>ament_index_python</test_depend>
+  <test_depend>dogzilla_device_motion</test_depend>
+  <test_depend>dogzilla_motion_protection</test_depend>
+  <test_depend>geometry_msgs</test_depend>
+  <test_depend>sensor_msgs</test_depend>
+  <test_depend>tf2_ros_py</test_depend>
   <export><build_type>ament_python</build_type></export>
 </package>

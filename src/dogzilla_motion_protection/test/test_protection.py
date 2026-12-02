@@ -31,6 +31,7 @@ def target(kind, name):
 
 def test_unconfigured_protection_reports_not_ready():
     core = Protection(Settings(), lambda: 0, lambda _: None)
+    assert core.status().bind_token == UUID()
     assert not core.status().ready
     assert core.status().reason == "CONFIGURATION_REQUIRED"
 
@@ -486,3 +487,21 @@ def test_operation_pressed_during_initial_stop_cannot_start_after_settling():
     rig.scan()
     rig.input(True)
     assert rig.command().target.kind == MotionTarget.STOP_ALL
+
+
+def test_stop_arriving_before_first_input_fences_that_operation():
+    rig = Rig()
+    req = OperatorEvent.Request(
+        session=rig.session,
+        requester_id=rig.session.owner_id,
+        event_id=uid(),
+        operation_id=rig.op,
+        kind=OperatorEvent.Request.STOP_OPERATION,
+    )
+    assert rig.c.event(req) == (True, "OK")
+    stop = rig.commands[-1]
+    assert stop.operation_id == req.operation_id
+    rig.ack()
+    rig.input()
+    rig.input(True)
+    assert rig.command() == stop

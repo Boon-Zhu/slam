@@ -30,6 +30,7 @@ class LinkState:
     pending_rear_ack: str = NIL
     command: Record = field(default_factory=dict)
     receipt: Record = field(default_factory=dict)
+    device_stop: Record = field(default_factory=dict)
     radar_fault_id: str = NIL
     device_radar_fault_id: str = NIL
     radar_permission_id: str = NIL
