@@ -16,7 +16,7 @@ from rclpy.executors import SingleThreadedExecutor  # type: ignore[import-untype
 from rclpy.node import Node  # type: ignore[import-untyped]
 from std_srvs.srv import Trigger  # type: ignore[import-untyped]
 
-from dogzilla_mapping.bundle import digest
+from dogzilla_mapping.bundle import digest, read_native
 from dogzilla_mapping.save_tasks import OutcomeUnknown
 
 
@@ -39,6 +39,7 @@ class RoundWorker:
         self.namespace = "/mapping/round_" + uuid4().hex
         self.frozen = False
         self.native_hash: str | None = None
+        self.native: Path | None = None
         self.context = Context()
         self.context.init()
         self.node = Node(
@@ -101,7 +102,7 @@ class RoundWorker:
         self.node.destroy_node()
         self.context.shutdown()
 
-    def _trigger(self, client) -> None:
+    def _trigger(self, client) -> str:
         future = client.call_async(Trigger.Request())
         self.executor.spin_until_future_complete(future, timeout_sec=self.timeout_s)
         if not future.done():
@@ -112,6 +113,7 @@ class RoundWorker:
             raise OutcomeUnknown("missing mapping worker response")
         if not result.success:
             raise RuntimeError(result.message)
+        return str(result.message)
 
     def can_retry(self, round_id: str) -> bool:
         return bool(
@@ -131,11 +133,19 @@ class RoundWorker:
         if not self.frozen:
             self._trigger(self.freeze)
             self.frozen = True
-        self._trigger(self.write)
-        native = self.directory / "frozen.pbstream"
-        current_hash = digest(native)
-        if self.native_hash is not None and current_hash != self.native_hash:
+        # Preserve a damaged or partial file for diagnosis and serialize a new
+        # generation from the same in-memory graph if a previous copy is lost.
+        if self.native and self.native_hash and self.native.is_file():
+            if digest(self.native) == self.native_hash:
+                return self.native
+        name = self._trigger(self.write)
+        if not name or Path(name).name != name or not name.endswith(".pbstream"):
+            raise OutcomeUnknown("invalid snapshot reference from worker")
+        native = self.directory / name
+        read_native(native)
+        checksum = digest(native)
+        if self.native_hash is not None and checksum != self.native_hash:
             self.frozen = False
-            raise OutcomeUnknown("frozen native changed")
-        self.native_hash = current_hash
+            raise OutcomeUnknown("frozen source identity changed")
+        self.native_hash, self.native = checksum, native
         return native

@@ -57,6 +57,14 @@ def check_grid(directory: Path, resolution: float) -> list[int]:
     return [width, height]
 
 
+def read_native(native: Path) -> dict[str, int]:
+    package = "dogzilla_mapping"
+    reader = Path(get_package_prefix(package)) / "lib" / package / "read_map"
+    readback = subprocess.run([reader, native], check=True, capture_output=True, text=True)
+    # Upstream progress information precedes the reader's structured result.
+    return json.loads(readback.stdout.strip().splitlines()[-1])
+
+
 def build_bundle(
     native: Path, directory: Path, *, round_id: str, task_id: str
 ) -> dict[str, Any]:
@@ -74,11 +82,7 @@ def build_bundle(
         Path(get_package_prefix("cartographer_ros"))
         / "lib/cartographer_ros/cartographer_pbstream_to_ros_map"
     )
-    readback = subprocess.run(
-        [reader, output], check=True, capture_output=True, text=True
-    )
-    # Some versions of the upstream progress reporter print before our JSON.
-    counts = json.loads(readback.stdout.strip().splitlines()[-1])
+    counts = read_native(output)
     resolution = 0.05
     subprocess.run(
         [

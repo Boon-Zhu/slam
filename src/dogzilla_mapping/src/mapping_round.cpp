@@ -33,7 +33,7 @@ void SyncPath(const fs::path& path) {
 // staging directory on the destination filesystem. Publication never replaces
 // an existing round file, even if another process wins the race.
 void WriteFrozen(cartographer::mapping::MapBuilderInterface& builder,
-                 const fs::path& directory) {
+                 const fs::path& directory, const std::string& name) {
   auto pattern = (directory / ".freeze-XXXXXX").string();
   if (!::mkdtemp(pattern.data())) {
     throw std::system_error(errno, std::generic_category(), "create staging directory");
@@ -45,7 +45,7 @@ void WriteFrozen(cartographer::mapping::MapBuilderInterface& builder,
       throw std::runtime_error("Cartographer could not serialize the frozen state");
     }
     SyncPath(snapshot);
-    fs::create_hard_link(snapshot, directory / "frozen.pbstream");
+    fs::create_hard_link(snapshot, directory / name);
   } catch (...) {
     std::error_code ignored;
     fs::remove_all(staging, ignored);
@@ -84,7 +84,7 @@ int main(int argc, char** argv) {
     executor.add_node(control);
     enum class Phase { mapping, frozen, failed };
     Phase phase = Phase::mapping;
-    bool written = false;
+    unsigned long generation = 0;
     auto freeze = control->create_service<Trigger>(
         "~/freeze", [&](Trigger::Request::SharedPtr, Trigger::Response::SharedPtr reply) {
           if (phase == Phase::mapping) {
@@ -108,16 +108,13 @@ int main(int argc, char** argv) {
             return;
           }
           try {
-            if (!written) {
-              WriteFrozen(*model, directory);
-              written = true;
-            }
-            // A lost directory sync may be retried after linking. Never
-            // replace a previously linked file with a different attempt.
-            SyncPath(directory / "frozen.pbstream");
+            const auto name = generation == 0 ? std::string("frozen.pbstream")
+                : "frozen-" + std::to_string(generation) + ".pbstream";
+            WriteFrozen(*model, directory, name);
+            ++generation;
             SyncPath(directory);
             reply->success = true;
-            reply->message = "FROZEN_NATIVE_WRITTEN";
+            reply->message = name;
           } catch (const std::exception& e) {
             reply->message = e.what();
           }

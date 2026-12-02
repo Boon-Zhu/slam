@@ -132,6 +132,13 @@ def test_accepted_task_freezes_owned_round_and_publishes_verified_map(tmp_path):
                 result = tasks.query("req")
                 assert result["task"]["state"] == "succeeded", result
                 assert result["current"]["round_id"] == round_id
+            first = mapper.write_source(round_id)
+            original = first.read_bytes()
+            first.write_bytes(b"truncated native cache")
+            regenerated = mapper.write_source(round_id)
+            assert regenerated != first
+            assert first.read_bytes() == b"truncated native cache"
+            assert regenerated.read_bytes() == original
         finally:
             peer.destroy_node()
             rclpy.shutdown()
