@@ -72,6 +72,8 @@ class RosProtection:
         self.current: Record = {}
         self.challenged: tuple[Record, int] | None = None
         self.pending: dict[str, Request] = {}
+        self.commands: dict[str, Record] = {}
+        self.receipts: dict[str, Record] = {}
         self.stop_id = NIL
         self.stop_command: Record = {}
         self.stop_receipt: Record = {}
@@ -142,6 +144,23 @@ class RosProtection:
             self.state.bind_token = NIL
         if self.state.radar_permission_id != NIL:
             self.state.radar_remaining_ns = max(0, self.permission_until - now)
+        command = self.commands.get(self.state.last_command_id, {})
+        receipt = self.receipts.get(self.state.last_receipt_event_id, {})
+        if (
+            command
+            and receipt
+            and receipt["command_id"] == self.state.last_command_id
+            and receipt["command_sequence"] == command["sequence"]
+        ):
+            previous = self.state.receipt
+            if (
+                previous.get("command_id") != self.state.last_command_id
+                or previous["stage"] <= receipt["stage"]
+            ):
+                self.state.receipt = receipt
+        else:
+            self.state.receipt = {}
+        self.state.command = command
         return self.state
 
     def _status(self, value: Record) -> None:
@@ -162,11 +181,25 @@ class RosProtection:
             and session != self.current
         ):
             self.state.bind_failed = True
+        if session == self.current:
+            self.state.last_command_id, self.state.last_receipt_event_id = (
+                value["last_command_id"],
+                value["last_receipt_event_id"],
+            )
+        else:
+            self.state.last_command_id = self.state.last_receipt_event_id = NIL
         self.state.session = session
         self.state.protection_epoch = epoch
         self.state.bind_token = value["bind_token"]
         self.ready = value["ready"] and not value["recovery_required"]
         self.reason = value["reason"]
+        self.state.refresh_operation = (
+            value["operation_id"]
+            if not value["ready"]
+            and not value["recovery_required"]
+            and value["reason"] in ("OBSTACLE", "CLEAR")
+            else NIL
+        )
         self.state.alerts = value["alerts"]
         self.state.radar_fault_id = next(
             (a["alert_id"] for a in value["alerts"] if a["code"] == "RADAR_FAULT"), NIL
@@ -196,11 +229,16 @@ class RosProtection:
         self.cap_at = monotonic_ns()
         self.cap_rev = value["revision"]
 
+    @staticmethod
+    def _remember(cache: dict[str, Record], identity: str, value: Record) -> None:
+        cache[identity] = value
+        if len(cache) > 128:
+            del cache[next(iter(cache))]
+
     def _command(self, value: Record) -> None:
         if value["session"] != self.current:
             return
-        if value["sequence"] >= self.state.command.get("sequence", 0):
-            self.state.command = value
+        self._remember(self.commands, value["command_id"], value)
         if value["command_id"] == self.stop_id:
             self.stop_command = value
 
@@ -209,14 +247,18 @@ class RosProtection:
             return
         if value["device_initiated"] and value["stop_scope"] == 5:
             # A originates this stop outside C's command sequence space.
-            self.state.device_stop = value
+            previous = self.state.device_stop
+            if (
+                previous.get("command_id") != value["command_id"]
+                or previous["stage"] <= value["stage"]
+            ):
+                self.state.device_stop = value
             return
         if value["command_id"] == self.stop_id and (
             not self.stop_receipt or self.stop_receipt["stage"] < 4
         ):
             self.stop_receipt = value
-        if value["command_sequence"] >= self.state.receipt.get("command_sequence", 0):
-            self.state.receipt = value
+        self._remember(self.receipts, value["event_id"], value)
 
     def proof(self, command_id: str) -> tuple[Record, Record]:
         return (
@@ -276,6 +318,9 @@ class RosProtection:
             self.challenged = challenge, monotonic_ns()
 
     def bind(self, session: Record, request_id: str, token: str) -> None:
+        self.commands.clear()
+        self.receipts.clear()
+        self.state.last_command_id = self.state.last_receipt_event_id = NIL
         self.current = session
         self.bound = False
         self.state.bind_failed = False

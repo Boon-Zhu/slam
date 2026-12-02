@@ -49,10 +49,15 @@ class OperatorClient:
         if duration_ms <= 0 or not (translation or rotation):
             return {"ok": False, "reason": "POSITIVE_DURATION_AND_TARGET_REQUIRED"}
 
-        def submit(translation: str, rotation: str, remaining_ms: int) -> Record:
+        def submit(translation: str, rotation: str, end: float | None) -> Record | None:
             challenge = self.call("challenge")
             if not challenge["ok"]:
                 return challenge
+            remaining_ms = (
+                duration_ms if end is None else int((end - monotonic()) * 1000)
+            )
+            if remaining_ms <= 0:
+                return None
             return self.call(
                 "input",
                 challenge=challenge["challenge"],
@@ -66,14 +71,17 @@ class OperatorClient:
         status = self.call("status")
         if status.get("operation_id") != NIL:
             return {"ok": False, "reason": "OPERATION_IN_PROGRESS"}
-        neutral = submit("", "", duration_ms)
+        neutral = submit("", "", None)
+        assert neutral is not None
         if not neutral["ok"]:
             return neutral
         end = monotonic() + duration_ms / 1000
         operation = NIL
         try:
-            while (remaining := int((end - monotonic()) * 1000)) > 0:
-                result = submit(translation, rotation, remaining)
+            while monotonic() < end:
+                result = submit(translation, rotation, end)
+                if result is None:
+                    break
                 if not result["ok"]:
                     return result
                 operation = result["operation_id"]

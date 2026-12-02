@@ -3,6 +3,7 @@
 import math
 import uuid
 
+import pytest
 from dogzilla_interfaces.msg import (
     AxisWrite,
     MotionCapabilities,
@@ -121,7 +122,7 @@ class Rig:
         h.scan_header.frame_id = "laser"
         self.c.health(h)
 
-    def ack(self):
+    def ack(self, axes=(1, 2, 4, 8)):
         stop = self.commands[-1]
         assert stop.target.kind in (MotionTarget.STOP_ALL, MotionTarget.STOP_MOVEMENT)
         receipt = MotionReceipt(
@@ -143,7 +144,7 @@ class Rig:
             AxisWrite(
                 axis=a, outcome=AxisWrite.COMPLETE, expected_bytes=4, written_bytes=4
             )
-            for a in [1, 2, 4, 8]
+            for a in axes
         ]
         self.c.receipt(receipt)
         return receipt
@@ -503,5 +504,76 @@ def test_stop_arriving_before_first_input_fences_that_operation():
     assert stop.operation_id == req.operation_id
     rig.ack()
     rig.input()
+    rig.input(True)
+    assert rig.command() == stop
+
+
+def test_reordered_full_stop_writes_cannot_release_a_motion_barrier():
+    rig = Rig()
+    rig.input(True)
+    rig.command()
+    rig.scan([(180, 0.4)])
+    rig.ack((2, 1, 4, 8))
+    assert not rig.c.status().ready
+    assert rig.command().target.kind == MotionTarget.STOP_ALL
+    rig.ack()
+    assert rig.command().target == rig.tread
+
+
+@pytest.mark.parametrize("health", ["unpaired", "expired", "unknown", "missing"])
+def test_only_a_current_identified_device_fault_can_be_confirmed(health):
+    rig = Rig()
+    if health == "missing":
+        rig.c.bound(rig.session)
+    else:
+        rig.now += 101 * MS
+        if health != "expired":
+            rig.c.health(
+                RadarHealth(
+                    device_epoch=rig.a.device_epoch,
+                    sequence=rig.health_seq + 1,
+                    health=RadarHealth.HEALTHY
+                    if health == "unpaired"
+                    else RadarHealth.UNKNOWN,
+                )
+            )
+    rig.c.tick()
+    status = rig.c.status()
+    for alert in status.alerts:
+        assert not rig.c.event(
+            event(rig, OperatorEvent.Request.CONFIRM_RADAR, alert.alert_id, True)
+        )[0]
+    assert all(alert.code != "RADAR_FAULT" for alert in status.alerts)
+    assert status.radar_permission_id == UUID()
+    rig.input()
+    rig.input(True)
+    assert rig.command().target.kind == MotionTarget.STOP_ALL
+
+
+def test_existing_radar_permission_cannot_cover_loss_of_device_health():
+    rig = Rig()
+    fid = uid()
+    fault(rig, fid)
+    assert rig.c.event(event(rig, OperatorEvent.Request.CONFIRM_RADAR, fid, True))[0]
+    rig.input()
+    rig.input(True)
+    assert rig.command().target == rig.forward
+    rig.health_seq += 1
+    rig.c.health(
+        RadarHealth(
+            device_epoch=rig.a.device_epoch,
+            sequence=rig.health_seq,
+            health=RadarHealth.UNKNOWN,
+        )
+    )
+    stop = rig.commands[-1]
+    assert stop.target.kind == MotionTarget.STOP_ALL
+    assert rig.c.status().radar_permission_remaining_ns > 0
+    assert not rig.c.event(event(rig, OperatorEvent.Request.CONFIRM_RADAR, fid, True))[
+        0
+    ]
+    rig.ack()
+    rig.input()
+    rig.op = uid()
     rig.input(True)
     assert rig.command() == stop

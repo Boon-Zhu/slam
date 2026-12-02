@@ -147,6 +147,10 @@ def test_handoff_rejects_partial_or_mismatched_wire_evidence():
     session.call("claim", a, {})
     key = session.call("claim", b, {})["stop"]["command_id"]
     command, receipt = link.proof(key)
+    writes = receipt["writes"]
+    writes[0], writes[1] = writes[1], writes[0]
+    assert not session.call("settled", b, {"command_id": key})["ok"]
+    writes[0], writes[1] = writes[1], writes[0]
     receipt["writes"][1]["written_bytes"] = 3
     assert not session.call("settled", b, {"command_id": key})["ok"]
     receipt["writes"][1]["written_bytes"] = 9

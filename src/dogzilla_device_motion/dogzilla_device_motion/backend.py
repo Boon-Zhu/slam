@@ -50,7 +50,7 @@ class VendorWriter:
         self.adapter = adapter
 
     def query(self, method: str, interrupt: Callable[[], bool]) -> Feedback:
-        return self.adapter.query(method, interrupt)
+        return self.adapter.query_nonblocking(method, interrupt)
 
     def write(self, axis: int, value: int) -> WriteResult:
         name, register = AXIS_REGISTERS[axis]

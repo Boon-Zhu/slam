@@ -121,6 +121,15 @@ def test_ambiguous_worker_result_preserves_old_map_and_blocks_new_round(tmp_path
         with pytest.raises(ValueError, match="ABANDON_NOT_ALLOWED"):
             tasks.abandon("second")
         assert tasks.query("s2")["current"]["task_id"] == first["task_id"]
+    with SaveTasks(tmp_path, write, export=export_fixture) as recovered:
+        result = recovered.query("s2")
+        assert result["task"]["state"] == "failed"
+        assert result["task"]["reason"] == "OWNER_RESTARTED_UNPUBLISHED"
+        assert not result["task"]["retryable"]
+        assert result["current"]["task_id"] == first["task_id"]
+        assert result["active_round"] == "second"
+        recovered.abandon("second")
+        recovered.start_round("third")
     (tmp_path / "bundles" / first["task_id"] / "map.pgm").write_bytes(b"truncated")
     with pytest.raises(OutcomeUnknown, match="COMMITTED_ARTIFACT"):
         SaveTasks(tmp_path, write, export=export_fixture)
@@ -218,3 +227,23 @@ with SaveTasks(root, source) as tasks:
         assert state["current"]["task_id"] == first["task_id"]
         recovered.abandon("interrupted")
         recovered.start_round("next")
+
+
+def test_reopened_round_without_save_requires_explicit_abandon(tmp_path):
+    def source(round_id):
+        return tmp_path / "source"
+
+    with SaveTasks(tmp_path, source, export=export_fixture) as tasks:
+        tasks.start_round("saved")
+        first = tasks.accept("saved-task", "saved", stop_id="one")
+        wait_for_result(tasks, "saved-task")
+        tasks.start_round("lost")
+        with pytest.raises(ValueError, match="ABANDON_NOT_ALLOWED"):
+            tasks.abandon("lost")
+    with SaveTasks(tmp_path, source, export=export_fixture) as tasks:
+        assert tasks.query()["active_round"] == "lost"
+        with pytest.raises(ValueError, match="ROUND_ACTIVE"):
+            tasks.start_round("new")
+        tasks.abandon("lost")
+        tasks.start_round("new")
+        assert tasks.query()["current"]["task_id"] == first["task_id"]

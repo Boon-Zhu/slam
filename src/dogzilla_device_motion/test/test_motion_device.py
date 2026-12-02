@@ -736,7 +736,7 @@ def test_configured_owner_samples_selected_feedback_in_bound_session(peer):
     session = str(uuid.UUID(bytes=bytes(peer.session.session_id.uuid)))
     for method in ("read_motor", "read_imu_raw"):
         sample = peer.wait(
-            lambda: next(
+            lambda method=method: next(
                 (
                     f
                     for f in peer.feedback
@@ -923,3 +923,50 @@ def test_query_backend_error_is_recorded_and_motion_owner_still_accepts_stop():
         stop = stop_all(peer, 1)
         peer.stop.publish(stop)
         assert len(await_stage(peer, stop, MotionReceipt.WRITTEN).writes) == 4
+
+
+def test_backpressured_feedback_never_waits_for_uart_output_space():
+    from dogzilla_device_capture.vendor_adapter import (
+        VENDOR_SOURCE_SHA256,
+        VendorAdapter,
+    )
+    from dogzilla_device_motion.backend import VendorWriter
+
+    source = os.environ.get("DOGZILLA_VENDOR_SOURCE")
+    if not source:
+        pytest.skip("set DOGZILLA_VENDOR_SOURCE to pinned 3.1.9 for PTY")
+    assert hashlib.sha256(Path(source).read_bytes()).hexdigest() == VENDOR_SOURCE_SHA256
+    factory = runpy.run_path(source)["DOGZILLA"]
+    master, slave = os.openpty()
+    try:
+        vendor = factory(port=os.ttyname(slave), baud=115200, verbose=False)
+        port = vendor.ser
+        writer = VendorWriter(VendorAdapter(vendor))
+        try:
+            import termios
+
+            termios.tcflow(port.fileno(), termios.TCOOFF)
+            for block in (b"z" * 4096, b"z"):
+                try:
+                    while os.write(port.fileno(), block):
+                        pass
+                except BlockingIOError:
+                    pass
+            feedback = writer.query("read_battery", lambda: False)
+            assert not feedback.valid
+            assert any(c.op == "write" and c.data == b"" for c in feedback.chunks)
+            termios.tcflow(port.fileno(), termios.TCOON)
+            os.set_blocking(master, False)
+            try:
+                while os.read(master, 4096):
+                    pass
+            except BlockingIOError:
+                pass
+            result, _ = writer.write(1, 0)
+            assert result.outcome == result.COMPLETE
+            assert port.write_timeout == 0.05 and port.timeout == 0.005
+        finally:
+            writer.close()
+    finally:
+        os.close(master)
+        os.close(slave)

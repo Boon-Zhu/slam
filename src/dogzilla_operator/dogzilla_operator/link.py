@@ -24,10 +24,13 @@ class LinkState:
     bind_token: str = NIL
     session: Record = field(default_factory=dict)
     ready: bool = False
+    refresh_operation: str = NIL
     reason: str = "WAITING_FOR_PROTECTION"
     alerts: list[Record] = field(default_factory=list)
     hide_forward_key: bool = False
     pending_rear_ack: str = NIL
+    last_command_id: str = NIL
+    last_receipt_event_id: str = NIL
     command: Record = field(default_factory=dict)
     receipt: Record = field(default_factory=dict)
     device_stop: Record = field(default_factory=dict)

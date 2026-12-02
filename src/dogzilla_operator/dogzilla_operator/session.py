@@ -359,7 +359,7 @@ class OperatorSession:
             if self.operation != NIL and (
                 self.clock() >= self.deadline_ns
                 or self.needs_rebind
-                or not state.ready
+                or (not state.ready and state.refresh_operation != self.operation)
                 or state.pending_rear_ack != NIL
                 or state.session != self.binding
             ):
@@ -418,7 +418,8 @@ class OperatorSession:
                 self.rotation,
             ):
                 return {"ok": False, "reason": "OBSERVED_ACTION_FIXED"}
-        if not self._status(conn)["ready"]:
+        status = self._status(conn)
+        if not status["ready"] and not status["can_refresh"]:
             conn.armed = False
             return {"ok": False, "reason": "MOTION_NOT_READY"}
         remaining = data.get("remaining_ms")
@@ -503,6 +504,9 @@ class OperatorSession:
             "alerts": state.alerts,
             "hide_forward_key": state.hide_forward_key,
             "pending_rear_ack": state.pending_rear_ack,
+            "last_command_id": state.last_command_id,
+            "last_receipt_event_id": state.last_receipt_event_id,
+            "receipt_pending": state.last_command_id != NIL and not state.receipt,
             "command": state.command,
             "receipt": state.receipt,
             "device_stop": state.device_stop,
@@ -514,6 +518,10 @@ class OperatorSession:
             "radar_permission_id": state.radar_permission_id,
             "radar_remaining_ns": state.radar_remaining_ns,
             "stop": self.stop_record.copy(),
+            "can_refresh": not blocked
+            and state.session == self.binding
+            and self.operation != NIL
+            and state.refresh_operation == self.operation,
             "ready": not blocked and state.ready and state.session == self.binding,
             "reason": (
                 "TIMING_UNCONFIGURED"

@@ -83,11 +83,23 @@ class SaveTasks:
                 # cannot be split. A partial bundle alone is never current.
                 db.execute(
                     "UPDATE tasks SET state='failed', reason='OWNER_RESTARTED_UNPUBLISHED', retryable=0 "
-                    "WHERE state IN ('accepted','running')"
+                    "WHERE state IN ('accepted','running','unknown') AND NOT EXISTS ("
+                    "SELECT 1 FROM state WHERE current_task=tasks.task_id)"
                 )
+                self.orphan_round = db.execute(
+                    "SELECT active_round FROM state"
+                ).fetchone()[0]
                 db.execute("UPDATE state SET revision=revision+1")
                 current = self._current(db)
                 if current:
+                    if (
+                        db.execute(
+                            "SELECT state FROM tasks WHERE task_id=?",
+                            (current["task_id"],),
+                        ).fetchone()[0]
+                        != "succeeded"
+                    ):
+                        raise OutcomeUnknown("CURRENT_TASK_UNCONFIRMED")
                     self._verify_committed(current)
             sync(root)
             self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="map-save")
@@ -208,6 +220,8 @@ class SaveTasks:
                 return self._task(old)
             if db.execute("SELECT active_round FROM state").fetchone()[0] != round_id:
                 raise ValueError("ROUND_MISMATCH")
+            if round_id == self.orphan_round:
+                raise ValueError("ROUND_SOURCE_LOST")
             last = db.execute(
                 "SELECT * FROM tasks WHERE round_id=? ORDER BY rowid DESC LIMIT 1",
                 (round_id,),
@@ -292,7 +306,12 @@ class SaveTasks:
                 "SELECT state FROM tasks WHERE round_id=? ORDER BY rowid DESC LIMIT 1",
                 (round_id,),
             ).fetchone()
-            if not last or last[0] != "failed":
+            if not (
+                last
+                and last[0] == "failed"
+                or not last
+                and round_id == self.orphan_round
+            ):
                 raise ValueError("ABANDON_NOT_ALLOWED")
             db.execute("UPDATE tasks SET retryable=0 WHERE round_id=?", (round_id,))
             db.execute("UPDATE state SET active_round=NULL,revision=revision+1")

@@ -115,6 +115,7 @@ class Protection:
         self.pending: MotionCommand | None = None
         self.last_command_id = NIL
         self.last_receipt_id = NIL
+        self.last_receipt_stage = 0
         self.holds: list[MotionAlert] = []
         self.reason = "RECOVERY_REQUIRED"
         self.last_scan: Scan | None = None
@@ -265,6 +266,7 @@ class Protection:
         self.stop_terminal_failure = False
         self.pending = stop
         self.last_command_id = stop.command_id
+        self.last_receipt_id, self.last_receipt_stage = NIL, 0
         self.send(stop)
 
     def receipt(self, msg: MotionReceipt) -> None:
@@ -274,8 +276,10 @@ class Protection:
             self.active
             and msg.command_id == self.active.command_id
             and msg.command_sequence == self.active.sequence
+            and msg.command_id == self.last_command_id
+            and msg.stage >= self.last_receipt_stage
         ):
-            self.last_receipt_id = msg.event_id
+            self.last_receipt_id, self.last_receipt_stage = msg.event_id, msg.stage
         if msg.device_initiated and msg.stop_scope == T.STOP_ALL:
             self._unbind(msg.reason or "COMMAND_TIMEOUT")
             return
@@ -302,7 +306,8 @@ class Protection:
             or msg.segment_id != stop.segment_id
         ):
             return
-        self.last_receipt_id = msg.event_id
+        if msg.stage >= self.last_receipt_stage:
+            self.last_receipt_id, self.last_receipt_stage = msg.event_id, msg.stage
         if msg.stage in (
             MotionReceipt.FAILED,
             MotionReceipt.UNKNOWN,
@@ -316,16 +321,14 @@ class Protection:
         if self.stop_terminal_failure or msg.stage != MotionReceipt.WRITTEN:
             return
         required = 15 if stop.target.kind == T.STOP_ALL else self.active_mask
-        axes = {w.axis for w in msg.writes}
-        if (
-            axes != {axis for axis in (1, 2, 4, 8) if required & axis}
-            or len(axes) != len(msg.writes)
-            or any(
-                w.outcome != AxisWrite.COMPLETE
-                or w.expected_bytes == 0
-                or w.written_bytes != w.expected_bytes
-                for w in msg.writes
-            )
+        axes = [w.axis for w in msg.writes]
+        if stop.target.kind != T.STOP_ALL:
+            axes.sort()
+        if axes != [axis for axis in (1, 2, 4, 8) if required & axis] or any(
+            w.outcome != AxisWrite.COMPLETE
+            or w.expected_bytes == 0
+            or w.written_bytes != w.expected_bytes
+            for w in msg.writes
         ):
             return
         if self.active and self.active.target.kind in (T.TRANSLATE, T.TURN):
@@ -387,6 +390,7 @@ class Protection:
             and not self.neutral_needed
             and self.now() >= self.settle_until
             and not self.pending
+            and (self._radar_ok() or self._explicit_fault())
             and not self.holds
         )
         alerts = list(self.holds)
@@ -414,6 +418,13 @@ class Protection:
             and reason in ("OK", "CLEAR", "RELEASED")
         ):
             reason = "CAPABILITY_UNVERIFIED"
+        if (
+            self.session.session_id != NIL
+            and not self._radar_ok()
+            and not self._explicit_fault()
+            and reason in ("CLEAR", "RELEASED", "OK", "RADAR_FAULT")
+        ):
+            reason = "SCAN_UNAVAILABLE"
         if self.holds:
             reason = self.holds[0].code
         elif self.rear_pending != NIL:
@@ -494,43 +505,22 @@ class Protection:
         self._plan()
 
     def _radar_state(self) -> None:
-        if self._radar_ok():
-            self.fault_id = NIL
-            self.fault_class = ""
-        else:
-            h = self.health_msg
-            explicit = (
-                h.health == RadarHealth.FAULT
-                and h.fault_id != NIL
-                and bool(h.fault_class)
-                and self.now() < self.health_until
-            )
-            stabilizing = (
-                self.paired is not None
-                and self.now() < self.paired_until
-                and self.fault_id != NIL
-            )
-            cls = (
-                h.fault_class
-                if explicit
-                else self.fault_class
-                if stabilizing
-                else "SCAN_UNAVAILABLE"
-            )
-            if (
-                self.fault_id == NIL
-                or cls != self.fault_class
-                or (explicit and self.fault_id != h.fault_id)
-            ):
+        h = self.health_msg
+        if self._explicit_fault():
+            if self.fault_id != h.fault_id or self.fault_class != h.fault_class:
                 had_fault = self.fault_id != NIL
-                self.fault_class = cls
-                self.fault_id = h.fault_id if explicit else new_id()
+                self.fault_id, self.fault_class = h.fault_id, h.fault_class
                 self.fault_operation = self.operation
                 if self.operation != NIL:
                     self._stop("RADAR_FAULT")
                     if had_fault or self._permitted():
                         self._retire()
                         self.fault_operation = NIL
+        else:
+            self.fault_id, self.fault_class, self.fault_operation = NIL, "", NIL
+            if not self._radar_ok() and self.operation != NIL:
+                self._stop("SCAN_UNAVAILABLE")
+                self._retire()
         if self.permission != NIL and self.now() >= self.permission_until:
             self.permission = NIL
             if self.fault_id != NIL:
@@ -538,9 +528,19 @@ class Protection:
                     self._stop("RADAR_FAULT")
                 self._retire()
 
+    def _explicit_fault(self) -> bool:
+        h = self.health_msg
+        return (
+            h.health == RadarHealth.FAULT
+            and h.fault_id != NIL
+            and bool(h.fault_class)
+            and self.now() < self.health_until
+        )
+
     def _permitted(self) -> bool:
         return (
-            self.permission != NIL
+            self._explicit_fault()
+            and self.permission != NIL
             and self.permission_class == self.fault_class
             and self.now() < self.permission_until
         )
@@ -817,6 +817,10 @@ class Protection:
             self._retire()
             self.retired.add(key(msg.operation_id))
             return
+        if not self._radar_ok() and not self._explicit_fault():
+            self.reason = "SCAN_UNAVAILABLE"
+            self.retired.add(key(msg.operation_id))
+            return
         if (
             self.fault_id != NIL
             and not self._permitted()
@@ -880,6 +884,8 @@ class Protection:
             self.rear_pending = NIL
         elif (
             req.kind == OperatorEvent.Request.CONFIRM_RADAR
+            and self._explicit_fault()
+            and req.alert_id == self.health_msg.fault_id
             and req.alert_id == self.fault_id
             and req.human_authorization_id != NIL
         ):
@@ -922,7 +928,9 @@ class Protection:
         decision_until = self.paired_until
         if self.fault_id != NIL:
             decision_until = (
-                self.permission_until if self._permitted() else self.last_good_until
+                min(self.permission_until, self.health_until)
+                if self._permitted()
+                else self.last_good_until
             )
         deadline = min(
             self.input_until, self.segment_limit, self.cap_until, decision_until
@@ -945,4 +953,5 @@ class Protection:
         self.active = cmd
         self.active_mask = profile.axis_mask
         self.last_command_id = cmd.command_id
+        self.last_receipt_id, self.last_receipt_stage = NIL, 0
         self.send(cmd)

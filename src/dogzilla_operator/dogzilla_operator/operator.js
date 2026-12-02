@@ -16,6 +16,7 @@ function paint() {
   $("connection").textContent = "本入口 " + status.connection + "　持权入口 " + (status.owner || "无");
   $("ready").textContent = status.ready ? "控制链就绪" : "控制链未就绪";
   $("reason").textContent = [status.reason, ...(status.reporting === "A_REPORT_STALE" ? ["设备错误上报已过期"] : []),
+    ...(status.receipt_pending ? ["等待当前命令的关联回执"] : []),
     ...(status.alerts || []).map(a => a.code + " " + a.note),
     ...(status.active_holds || []).map(a => a.code)].join("　");
   $("settled").hidden = !status.stop?.written || Boolean(status.stop?.observed_by);
@@ -54,7 +55,7 @@ async function poll() {
     if (!token) token = (await api("connect", {interface: "browser"})).token;
     status = await api("status");
     if (!status.ok) throw Error(status.reason);
-    if (status.connection === status.owner && status.ready && document.hasFocus() && !document.hidden) {
+    if (status.connection === status.owner && (status.ready || status.can_refresh) && document.hasFocus() && !document.hidden) {
       const revision = generation;
       const c = await api("challenge");
       if (c.ok && revision === generation && document.hasFocus() && !document.hidden) {

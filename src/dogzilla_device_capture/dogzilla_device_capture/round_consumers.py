@@ -112,6 +112,7 @@ def serial_report(bag: Path) -> dict[str, Any]:
     byte_counts: dict[str, Counter[str]] = defaultdict(Counter)
     commands: set[tuple[str, str]] = set()
     receipts: dict[tuple[str, str], set[tuple[int, ...]]] = defaultdict(set)
+    local_stops: dict[tuple[str, str], set[tuple[int, ...]]] = defaultdict(set)
     for topic, msg, _ in messages(
         bag, ("/motion/command", "/motion/stop", "/motion/receipt")
     ):
@@ -120,10 +121,13 @@ def serial_report(bag: Path) -> dict[str, Any]:
             str(UUID(bytes=bytes(msg.command_id.uuid))),
         )
         if topic == "/motion/receipt":
-            receipts[key].update(
+            writes = {
                 (w.axis, w.outcome, w.expected_bytes, w.written_bytes)
                 for w in msg.writes
-            )
+            }
+            receipts[key].update(writes)
+            if msg.device_initiated and msg.stop_scope == 5:
+                local_stops[key].update(writes)
         else:
             commands.add(key)
     axes: Counter[str] = Counter()
@@ -157,7 +161,12 @@ def serial_report(bag: Path) -> dict[str, Any]:
                 axes["malformed_detail"] += 1
                 continue
             key = (msg.session_id, msg.request_id)
-            axes["matched_command" if key in commands else "no_matching_command"] += 1
+            if write in local_stops.get(key, set()):
+                axes["matched_device_stop"] += 1
+            elif key in commands:
+                axes["matched_command"] += 1
+            else:
+                axes["no_matching_command"] += 1
             axes[
                 "matched_receipt_axis"
                 if write in receipts.get(key, set())

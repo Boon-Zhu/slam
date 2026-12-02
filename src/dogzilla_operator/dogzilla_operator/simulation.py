@@ -66,6 +66,10 @@ class SimulatedProtection:
         )
         self.stops[key] = command, receipt
         self.state.command, self.state.receipt = self.stops[key]
+        self.state.last_command_id, self.state.last_receipt_event_id = (
+            key,
+            receipt["event_id"],
+        )
         self.state.operation_id = NIL
 
     def consume(self, snapshot: Record) -> None:
@@ -92,6 +96,9 @@ class SimulatedProtection:
             "reason": "SIMULATED",
             "event_id": new_id(),
         }
+
+        self.state.last_command_id = command_id
+        self.state.last_receipt_event_id = self.state.receipt["event_id"]
 
     def proof(self, command_id: str) -> tuple[Record, Record]:
         return self.stops.get(command_id, ({}, {}))

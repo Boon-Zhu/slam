@@ -51,3 +51,33 @@ def test_cli_timed_move_leaves_status_and_matched_stop(monkeypatch):
         server.shutdown()
         worker.join()
         server.server_close()
+
+
+def test_cli_deadline_includes_time_spent_waiting_for_challenge(monkeypatch):
+    from dogzilla_operator import operator_cli
+    from dogzilla_operator.link import NIL
+
+    now = 0.0
+    moving = []
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    def call(action, **data):
+        if action == "challenge":
+            advance(0.150)
+            return {"ok": True, "challenge": "fresh"}
+        if action == "input" and data["translation"]:
+            moving.append(data["remaining_ms"])
+            return {"ok": True, "operation_id": "move", "refresh_ms": 100}
+        return {"ok": True, "operation_id": NIL}
+
+    client = OperatorClient("http://localhost")
+    monkeypatch.setattr(client, "call", call)
+    monkeypatch.setattr(operator_cli, "monotonic", lambda: now)
+    monkeypatch.setattr(operator_cli, "sleep", advance)
+    assert not client.timed_move("forward_low", "", 100)["ok"]
+    assert moving == []
+    assert client.timed_move("forward_low", "", 200)["ok"]
+    assert len(moving) == 1 and 0 < moving[0] <= 50

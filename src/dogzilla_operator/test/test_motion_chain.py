@@ -352,3 +352,89 @@ def test_operator_rejects_reused_and_late_source_challenges(chain):
     request["challenge"] = ticket["challenge"]
     assert chain.client.call("input", **request)["reason"] == "EXPIRED_CHALLENGE"
     assert chain.client.call("status")["operation_id"] == NIL
+
+
+def test_held_operation_survives_delayed_obstacle_stop_then_resumes(chain):
+    chain.input()
+    op = chain.input("forward_low")["operation_id"]
+
+    def moving(profile):
+        return chain.wait_status(
+            lambda s: (
+                s["command"].get("operation_id") == op
+                and s["command"]["target"]["profile"] == profile
+            )
+        )
+
+    moving("forward_low")
+    for obstacle, profile in [(True, "tread_low"), (False, "forward_low")]:
+        chain.paused.add("receipt")
+        chain.tread_obstacle = obstacle
+        stop = until(
+            lambda expected_reason=("OBSTACLE" if obstacle else "CLEAR"): next(
+                (
+                    c
+                    for c in reversed(chain.messages["stop"])
+                    if c.reason == expected_reason
+                ),
+                None,
+            )
+        )
+        written = until(
+            lambda stop_id=stop.command_id: next(
+                (
+                    r
+                    for r in chain.messages["receipt"]
+                    if r.command_id == stop_id and r.stage == r.WRITTEN
+                ),
+                None,
+            )
+        )
+        state = chain.wait_status(lambda s: not s["ready"])
+        assert state["operation_id"] == op
+        assert chain.input("forward_low")["operation_id"] == op
+        chain.paused.remove("receipt")
+        chain.outputs["receipt"].publish(written)
+        moving(profile)
+    assert chain.client.call("release")["operation_id"] == NIL
+    chain.wait_status(lambda s: s["stop"].get("written"))
+
+
+@pytest.mark.parametrize("interruption", ["release", "receipt_timeout"])
+def test_obstacle_stop_cannot_revive_after_interruption(chain, interruption):
+    chain.input()
+    op = chain.input("forward_low")["operation_id"]
+    chain.wait_status(lambda s: s["command"].get("operation_id") == op)
+    chain.paused.add("receipt")
+    chain.tread_obstacle = True
+    barrier = until(
+        lambda: next(
+            (c for c in chain.messages["stop"] if c.reason == "OBSTACLE"), None
+        )
+    )
+    chain.wait_status(lambda s: s["can_refresh"])
+    if interruption == "release":
+        assert chain.client.call("release")["operation_id"] == NIL
+    else:
+
+        def withdrawn():
+            state = chain.client.call("status")
+            if state["operation_id"] == NIL:
+                return True
+            chain.input("forward_low")
+
+        until(withdrawn)
+    chain.paused.remove("receipt")
+    chain.tread_obstacle = False
+    prior = next(
+        r
+        for r in chain.messages["receipt"]
+        if r.command_id == barrier.command_id and r.stage == r.WRITTEN
+    )
+    chain.outputs["receipt"].publish(prior)
+    before = len(chain.messages["command"])
+    assert not chain.input("forward_low")["ok"]
+    sequence = chain.messages["input"][-1].sequence
+    until(lambda: chain.messages["input"][-1].sequence >= sequence + 2)
+    assert len(chain.messages["command"]) == before
+    assert chain.client.call("status")["operation_id"] == NIL

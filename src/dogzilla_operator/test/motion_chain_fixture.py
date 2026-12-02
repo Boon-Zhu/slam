@@ -84,6 +84,7 @@ class Chain:
         self.scan_count = 0
         self.rear = False
         self.front = False
+        self.tread_obstacle = False
         self.paused = set()
         self.messages = {}
         self.outputs = {}
@@ -92,6 +93,7 @@ class Chain:
         # DDS relays allow cutting one direction while all other links stay live.
         for key, msg, qos in [
             ("input", OperationInput, latest),
+            ("receipt", MotionReceipt, 32),
             ("command", MotionCommand, latest),
             ("stop", MotionCommand, 10),
             ("capabilities", MotionCapabilities, durable),
@@ -106,10 +108,6 @@ class Chain:
                     pub.publish(value)
 
             self.node.create_subscription(msg, "motion/" + key, forward, qos)
-        self.messages["receipt"] = []
-        self.node.create_subscription(
-            MotionReceipt, "motion/receipt", self.messages["receipt"].append, 32
-        )
         self.scan_pub = self.node.create_publisher(LaserScan, "scan", latest)
         self.frame = "laser_" + uuid4().hex
         tf = TransformStamped()
@@ -134,6 +132,8 @@ class Chain:
         msg.ranges = [2.0] * 360
         if self.rear:
             msg.ranges[0] = 0.12
+        if self.tread_obstacle:
+            msg.ranges[180] = 0.4
         if self.front:
             msg.ranges[180] = 0.10
         self.scan_pub.publish(msg)
@@ -169,7 +169,7 @@ class Chain:
             "motion_protection",
             self.ns,
             parameters=PROTECTION,
-            remaps=("motion/input:=relay/input",),
+            remaps=("motion/input:=relay/input", "motion/receipt:=relay/receipt"),
         )
         path = self.start(
             "dogzilla_operator",

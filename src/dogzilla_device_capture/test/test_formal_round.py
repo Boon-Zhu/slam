@@ -149,11 +149,48 @@ def test_formal_round_observes_existing_sources_and_seals_without_motion_owner(
                 ],
             )
         )
+        local_stop = uuid4()
+        writes = [
+            AxisWrite(axis=axis, outcome=1, expected_bytes=9, written_bytes=9)
+            for axis in (1, 2, 4, 8)
+        ]
+        receipts.publish(
+            MotionReceipt(
+                session=command.session,
+                command_id=UUID(uuid=list(local_stop.bytes)),
+                device_initiated=True,
+                stop_scope=5,
+                stage=MotionReceipt.WRITTEN,
+                writes=writes,
+            )
+        )
+        for identifier, axis in [(local_stop, axis) for axis in (1, 2, 4, 8)] + [
+            (uuid4(), 1)
+        ]:
+            events.publish(
+                CaptureEvent(
+                    session_id=str(sid),
+                    request_id=str(identifier),
+                    kind="AXIS_WRITE",
+                    detail=json.dumps(
+                        {
+                            "backend": "mock",
+                            "axis": axis,
+                            "outcome": 1,
+                            "expected_bytes": 9,
+                            "written_bytes": 9,
+                        }
+                    ),
+                )
+            )
         wait_until = time.monotonic() + 2
         while time.monotonic() < wait_until:
-            if json.loads(path.read_text())["sources"]["/capture/device/events"][
-                "count"
-            ]:
+            if (
+                json.loads(path.read_text())["sources"]["/capture/device/events"][
+                    "count"
+                ]
+                >= 6
+            ):
                 break
             time.sleep(0.02)
         os.kill(recorder.pid, signal.SIGINT)
@@ -178,6 +215,7 @@ def test_formal_round_observes_existing_sources_and_seals_without_motion_owner(
                 "--max-ray-gap-rad",
                 "2",
             ],
+            check=False,
             capture_output=True,
             text=True,
         )
@@ -187,8 +225,10 @@ def test_formal_round_observes_existing_sources_and_seals_without_motion_owner(
             "bytes_by_operation"
         ] == {"write_request": 3, "write": 2}
         assert summary["axis_writes"]["matched_command"] == 1
-        assert summary["axis_writes"]["matched_receipt_axis"] == 1
-        assert summary["axis_writes"]["events_by_backend"] == {"vendor": 1}
+        assert summary["axis_writes"]["matched_device_stop"] == 4
+        assert summary["axis_writes"]["no_matching_command"] == 1
+        assert summary["axis_writes"]["matched_receipt_axis"] == 5
+        assert summary["axis_writes"]["events_by_backend"] == {"vendor": 1, "mock": 5}
         assert summary["axis_writes"]["observed_vendor_tx_bytes"] == 2
         assert summary["feedback"] == {"read_motor:invalid": 1, "read_battery:valid": 1}
         assert summary["feedback_sessions"] == {str(sid): 1, "unbound": 1}

@@ -61,6 +61,7 @@ def test_bound_cli_input_and_confirmed_stop_cross_generated_ros_interfaces(
     challenge = peer.create_publisher(
         MotionChallenge, "motion/input_challenge", link.latest
     )
+    commands = peer.create_publisher(MotionCommand, "motion/command", link.latest)
     stops = peer.create_publisher(MotionCommand, "motion/stop", 10)
     receipts = peer.create_publisher(MotionReceipt, "motion/receipt", 32)
     observed = []
@@ -149,6 +150,57 @@ def test_bound_cli_input_and_confirmed_stop_cross_generated_ros_interfaces(
         assert send("")["ok"] and send("forward_low")["ok"]
         msg = eventually(lambda: observed and observed[-1])
         assert msg.translation.profile == "forward_low" and msg.lease.remaining_ns > 0
+        # Each C status nominates the actual command and receipt in this session.
+        first = MotionCommand(session=status.session, sequence=10, command_id=uid())
+        following = MotionCommand(session=status.session, sequence=11, command_id=uid())
+        older = MotionReceipt(
+            session=status.session,
+            command_id=first.command_id,
+            command_sequence=10,
+            event_id=uid(),
+            stage=MotionReceipt.WRITTEN,
+        )
+        written = MotionReceipt(
+            session=status.session,
+            command_id=following.command_id,
+            command_sequence=11,
+            event_id=uid(),
+            stage=MotionReceipt.WRITTEN,
+        )
+        status.last_command_id = following.command_id
+        status.last_receipt_event_id = older.event_id
+        commands.publish(following)
+        receipts.publish(older)
+
+        def read():
+            return session.call("status", cli, {})
+
+        eventually(lambda: read()["command"].get("sequence") == 11)
+        assert read()["receipt_pending"] and not read()["receipt"]
+        status.last_receipt_event_id = written.event_id
+        receipts.publish(written)
+        eventually(lambda: read()["receipt"].get("stage") == MotionReceipt.WRITTEN)
+        from copy import deepcopy
+
+        late = deepcopy(written)
+        late.event_id, late.stage = uid(), MotionReceipt.RECEIVED
+        receipts.publish(late)
+        # Marker arrives on the same ordered receipt stream after the late event.
+        marker = MotionReceipt(
+            session=status.session,
+            event_id=uid(),
+            command_id=uid(),
+            device_initiated=True,
+            stop_scope=5,
+            stage=MotionReceipt.WRITTEN,
+        )
+        receipts.publish(marker)
+        eventually(lambda: read()["device_stop"].get("stop_scope") == 5)
+        assert read()["receipt"]["stage"] == MotionReceipt.WRITTEN
+        assert not read()["receipt_pending"]
+        # A nominated newer receipt is still in transit.
+        status.last_receipt_event_id = uid()
+        assert eventually(lambda: read()["receipt_pending"] and not read()["receipt"])
         key = session.call("stop", cli, {})["stop"]["command_id"]
         eventually(lambda: session.call("status", cli, {})["stop"]["written"])
         assert session.call("settled", cli, {"command_id": key})["ok"]
