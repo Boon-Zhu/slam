@@ -618,9 +618,10 @@ class Protection:
             permitted = known and closest > self.cfg.translation_stop_m
         if permitted:
             return self.requested, "CLEAR"
+        if not full:
+            return None, "SCAN_COVERAGE_UNKNOWN"
         if (
             self.rear_blocked
-            or not full
             or whole <= self.cfg.tread_envelope_m + self.cfg.tread_drift_m
         ):
             return None, "TREAD_SPACE_UNKNOWN"
@@ -640,13 +641,13 @@ class Protection:
         )
 
     def _plan(self) -> MotionProfile | None:
-        if self.session.session_id == NIL or self.pending or self.operation == NIL:
+        if self.session.session_id == NIL or self.operation == NIL:
             return None
         if self.now() >= self.input_until:
             self._stop("INPUT_TIMEOUT")
             self._retire()
             return None
-        if self.active and self.now() >= self.segment_limit:
+        if self.active and not self.pending and self.now() >= self.segment_limit:
             self._stop(
                 "TREAD_LIMIT" if self.active.target.kind == T.TREAD else "EXPIRED"
             )
@@ -661,6 +662,11 @@ class Protection:
             candidate, reason = None, "CAPABILITY_UNVERIFIED"
         else:
             candidate, reason = self._select()
+        if reason == "SCAN_COVERAGE_UNKNOWN":
+            self._invalidate("TREAD_SPACE_UNKNOWN")
+            return None
+        if self.pending:
+            return None
         profile = self._profile(candidate) if candidate else None
         if candidate and not profile:
             reason = "CAPABILITY_UNVERIFIED"

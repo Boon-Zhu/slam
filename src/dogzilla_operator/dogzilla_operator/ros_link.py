@@ -197,7 +197,7 @@ class RosProtection:
             value["operation_id"]
             if not value["ready"]
             and not value["recovery_required"]
-            and value["reason"] in ("OBSTACLE", "CLEAR")
+            and value["reason"] in ("OBSTACLE", "TREAD_SPACE_UNKNOWN", "CLEAR")
             else NIL
         )
         self.state.alerts = value["alerts"]

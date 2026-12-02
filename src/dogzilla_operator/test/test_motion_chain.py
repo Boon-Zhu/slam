@@ -74,7 +74,16 @@ def test_rear_clearance_retires_held_key_until_release_and_confirmation(chain):
     chain.rear = False
     assert chain.input("forward_low")["reason"] == "RELEASE_REQUIRED"
     alert = state["pending_rear_ack"]
-    chain.client.call("ack_rear", alert_id=alert)
+    # Status and the fresh confirmation challenge travel on independent topics.
+    offset = len(chain.messages["confirmation"])
+    until(lambda: len(chain.messages["confirmation"]) >= offset + 2)
+    submitted = chain.client.call("ack_rear", alert_id=alert)["submitted_event"]
+    chain.wait_status(
+        lambda s: (
+            s["service_result"].get("event_id") == submitted
+            and s["service_result"]["accepted"]
+        )
+    )
     chain.wait_status(lambda s: s["ready"] and not s["hide_forward_key"])
     assert chain.input("forward_low")["reason"] == "RELEASE_REQUIRED"
     chain.input()
@@ -438,3 +447,51 @@ def test_obstacle_stop_cannot_revive_after_interruption(chain, interruption):
     until(lambda: chain.messages["input"][-1].sequence >= sequence + 2)
     assert len(chain.messages["command"]) == before
     assert chain.client.call("status")["operation_id"] == NIL
+
+
+def test_held_operation_resumes_after_front_obstacle_prevents_even_tread(chain):
+    chain.input()
+    op = chain.input("forward_low")["operation_id"]
+
+    def forward():
+        return chain.wait_status(
+            lambda s: (
+                s["command"].get("operation_id") == op
+                and s["command"]["target"]["profile"] == "forward_low"
+            )
+        )
+
+    forward()
+    chain.paused.add("receipt")
+    chain.front = True  # A valid 0.10 m return is inside the mock tread envelope.
+    barrier = until(
+        lambda: next(
+            (c for c in chain.messages["stop"] if c.reason == "TREAD_SPACE_UNKNOWN"),
+            None,
+        )
+    )
+    assert barrier.target.kind == barrier.target.STOP_ALL
+    written = until(
+        lambda: next(
+            (
+                r
+                for r in chain.messages["receipt"]
+                if r.command_id == barrier.command_id and r.stage == r.WRITTEN
+            ),
+            None,
+        )
+    )
+    state = chain.wait_status(lambda s: not s["ready"])
+    assert state["operation_id"] == op and state["can_refresh"]
+    assert chain.input("forward_low")["operation_id"] == op
+    chain.paused.remove("receipt")
+    chain.outputs["receipt"].publish(written)
+    chain.wait_status(lambda s: s["ready"] and s["reason"] == "TREAD_SPACE_UNKNOWN")
+    before = len(chain.messages["command"])
+    assert chain.input("forward_low")["operation_id"] == op
+    sequence = chain.messages["input"][-1].sequence
+    until(lambda: chain.messages["input"][-1].sequence >= sequence + 3)
+    assert len(chain.messages["command"]) == before
+    chain.front = False
+    assert forward()["operation_id"] == op
+    assert chain.client.call("release")["operation_id"] == NIL

@@ -164,7 +164,19 @@ def test_formal_round_observes_existing_sources_and_seals_without_motion_owner(
                 writes=writes,
             )
         )
-        for identifier, axis in [(local_stop, axis) for axis in (1, 2, 4, 8)] + [
+        # Both receipts attest to the same writes, but the independent event
+        # subscriber missed the one for TURN.
+        receipts.publish(
+            MotionReceipt(
+                session=command.session,
+                command_id=UUID(uuid=list(local_stop.bytes)),
+                device_initiated=True,
+                stop_scope=5,
+                stage=MotionReceipt.CALL_RETURNED,
+                writes=writes,
+            )
+        )
+        for identifier, axis in [(local_stop, axis) for axis in (1, 2, 4)] + [
             (uuid4(), 1)
         ]:
             events.publish(
@@ -189,7 +201,7 @@ def test_formal_round_observes_existing_sources_and_seals_without_motion_owner(
                 json.loads(path.read_text())["sources"]["/capture/device/events"][
                     "count"
                 ]
-                >= 6
+                >= 5
             ):
                 break
             time.sleep(0.02)
@@ -225,10 +237,12 @@ def test_formal_round_observes_existing_sources_and_seals_without_motion_owner(
             "bytes_by_operation"
         ] == {"write_request": 3, "write": 2}
         assert summary["axis_writes"]["matched_command"] == 1
-        assert summary["axis_writes"]["matched_device_stop"] == 4
+        assert summary["axis_writes"]["matched_device_stop"] == 3
         assert summary["axis_writes"]["no_matching_command"] == 1
-        assert summary["axis_writes"]["matched_receipt_axis"] == 5
-        assert summary["axis_writes"]["events_by_backend"] == {"vendor": 1, "mock": 5}
+        assert summary["axis_writes"]["matched_receipt_axis"] == 4
+        assert summary["axis_writes"]["missing_axis_write_events"] == 1
+        assert summary["axis_writes"]["missing_device_stop_axis_write_events"] == 1
+        assert summary["axis_writes"]["events_by_backend"] == {"vendor": 1, "mock": 4}
         assert summary["axis_writes"]["observed_vendor_tx_bytes"] == 2
         assert summary["feedback"] == {"read_motor:invalid": 1, "read_battery:valid": 1}
         assert summary["feedback_sessions"] == {str(sid): 1, "unbound": 1}
