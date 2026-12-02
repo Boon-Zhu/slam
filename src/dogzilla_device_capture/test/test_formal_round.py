@@ -83,6 +83,33 @@ def test_formal_round_observes_existing_sources_and_seals_without_motion_owner(
                 break
         else:
             pytest.fail("synthetic scan never written")
+        from dogzilla_capture_interfaces.msg import CaptureEvent, SerialChunk
+
+        # A sensor evidence publisher starts after discovery. Its fixed subscription
+        # must already exist; no legacy control service is provided.
+        events = fixture.create_publisher(CaptureEvent, "/capture/device/events", 10)
+        wait_until = time.monotonic() + 2
+        while not events.get_subscription_count() and time.monotonic() < wait_until:
+            time.sleep(0.02)
+        assert events.get_subscription_count()
+        events.publish(
+            CaptureEvent(
+                session_id="s",
+                request_id="c",
+                kind="AXIS_WRITE",
+                chunks=[
+                    SerialChunk(op="write_request", data=[1, 2, 3]),
+                    SerialChunk(op="write", data=[1, 2]),
+                ],
+            )
+        )
+        wait_until = time.monotonic() + 2
+        while time.monotonic() < wait_until:
+            if json.loads(path.read_text())["sources"]["/capture/device/events"][
+                "count"
+            ]:
+                break
+            time.sleep(0.02)
         os.kill(recorder.pid, signal.SIGINT)
         log = recorder.communicate(timeout=8)[0]
         assert recorder.returncode == 0, log
@@ -110,6 +137,10 @@ def test_formal_round_observes_existing_sources_and_seals_without_motion_owner(
         )
         assert result.returncode == 0, result.stderr
         summary = json.loads(result.stdout)
+        assert summary["serial_evidence"]["/capture/device/events"][
+            "bytes_by_operation"
+        ] == {"write_request": 3, "write": 2}
+        assert "/capture/device/feedback" in audit["missing_topics"]
         assert summary["analysis_completed"] and "ok" not in summary
         assert not summary["completeness"]["all_listed_topics_have_messages"]
         assert not summary["completeness"]["all_scan_headers_have_health"]

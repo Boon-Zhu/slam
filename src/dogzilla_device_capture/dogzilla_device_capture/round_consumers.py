@@ -151,11 +151,18 @@ def consume(directory: Path, max_gap: float, bundle: Path | None) -> dict[str, A
     health_headers = set()
     health_reasons: Counter[str] = Counter()
     feedback: Counter[str] = Counter()
+    serial_chunks: dict[str, Counter[str]] = defaultdict(Counter)
+    serial_bytes: dict[str, Counter[str]] = defaultdict(Counter)
     for topic, msg, _ in messages(
-        bag, ("/motion/radar_health", "/capture/device/feedback")
+        bag,
+        ("/motion/radar_health", "/capture/device/feedback", "/capture/device/events"),
     ):
-        if topic.endswith("feedback"):
-            feedback[msg.method + (":valid" if msg.valid else ":invalid")] += 1
+        if topic.startswith("/capture/device/"):
+            for chunk in msg.chunks:
+                serial_chunks[topic][chunk.op] += 1
+                serial_bytes[topic][chunk.op] += len(chunk.data)
+            if topic.endswith("feedback"):
+                feedback[msg.method + (":valid" if msg.valid else ":invalid")] += 1
         else:
             health_reasons[msg.reason] += 1
             if msg.has_scan:
@@ -326,6 +333,13 @@ def consume(directory: Path, max_gap: float, bundle: Path | None) -> dict[str, A
         "manifest_sha256": receipt["manifest_sha256"],
         "inspection": inspection,
         "feedback": dict(feedback),
+        "serial_evidence": {
+            topic: {
+                "chunks_by_operation": dict(serial_chunks[topic]),
+                "bytes_by_operation": dict(serial_bytes[topic]),
+            }
+            for topic in ("/capture/device/events", "/capture/device/feedback")
+        },
         "health_reasons": dict(health_reasons),
         "platform": json.loads(platform_file.read_text())
         if platform_file.exists()

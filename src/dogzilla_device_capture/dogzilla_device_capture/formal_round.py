@@ -31,6 +31,8 @@ FORMAL_TOPICS = {
     "/tf": "tf2_msgs/msg/TFMessage",
     "/tf_static": "tf2_msgs/msg/TFMessage",
     "/camera/image_raw": "sensor_msgs/msg/Image",
+    "/capture/device/events": "dogzilla_capture_interfaces/msg/CaptureEvent",
+    "/capture/device/feedback": "dogzilla_capture_interfaces/msg/Feedback",
     **{"/motion/" + k: "dogzilla_interfaces/msg/" + v for k, v in MOTION_TYPES.items()},
 }
 DEPENDENCIES = (
@@ -51,13 +53,23 @@ def prepare_sources(node: Any, directory: Path, stale: float) -> dict[str, Any]:
         for _, types in node.get_service_names_and_types()
     ):
         raise ValueError("legacy motion service discovered in formal capture domain")
-    sources = {
+    sources: dict[str, dict[str, object]] = {
         topic: {
             "topic": topic,
             "type": kind,
             "latched": topic
             in {"/tf_static", "/motion/capabilities", "/motion/status"},
-            "reliability": "best_effort",
+            "reliability": "reliable"
+            if topic
+            in {
+                "/motion/status",
+                "/motion/capabilities",
+                "/motion/stop",
+                "/motion/receipt",
+                "/capture/device/events",
+                "/capture/device/feedback",
+            }
+            else "best_effort",
             "stale_after_sec": stale,
             "require_message": topic
             in {
@@ -67,7 +79,8 @@ def prepare_sources(node: Any, directory: Path, stale: float) -> dict[str, Any]:
                 "/motion/capabilities",
                 "/tf_static",
             },
-            "required": topic not in {"/camera/image_raw", "/tf"},
+            "required": topic
+            not in {"/camera/image_raw", "/tf", "/capture/device/feedback"},
         }
         for topic, kind in FORMAL_TOPICS.items()
     }
