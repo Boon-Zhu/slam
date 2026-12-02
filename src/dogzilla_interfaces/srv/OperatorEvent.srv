@@ -1,0 +1,19 @@
+uint8 STOP_OPERATION=1
+uint8 ACK_REAR=2
+uint8 CONFIRM_RADAR=3
+MotionSession session
+unique_identifier_msgs/UUID event_id
+uint8 kind
+# D-verified requesting endpoint; may differ from owner for a stop.
+unique_identifier_msgs/UUID requester_id
+unique_identifier_msgs/UUID operation_id
+unique_identifier_msgs/UUID alert_id
+# Required for CONFIRM_RADAR; D records the linked on-site human decision.
+unique_identifier_msgs/UUID human_authorization_id
+# CONFIRMATION challenge for acknowledgements; unused for stops.
+MotionLease lease
+---
+# Acceptance of this event only. Execution is reported independently.
+bool accepted
+unique_identifier_msgs/UUID event_id
+string reason

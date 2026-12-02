@@ -24,6 +24,7 @@ docs/
 | 文档 | 内容简介 |
 | --- | --- |
 | [interface-baseline-decisions.md](architecture/interface-baseline-decisions.md) | 接口责任、技术栈、人员分工、版本范围、运动与故障行为、开发环境和 CI 的阶段决议，以及待核实事项。 |
+| [motion-interface-specification.md](architecture/motion-interface-specification.md) | #18 快速版 D/C/A 运动接口。含 ROS 2 端点、字段类型、档位、停止回执、告警确认和恢复时序。 |
 
 ### adr：单项架构决策
 

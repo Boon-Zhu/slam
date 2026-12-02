@@ -1,0 +1,9 @@
+# D calls C; C calls A. Expected epochs and proposed owner are in session.
+MotionSession session
+unique_identifier_msgs/UUID request_id
+unique_identifier_msgs/UUID expected_bind_token
+---
+# Accepted means bound in neutral/recovery state, not motion-ready.
+bool accepted
+unique_identifier_msgs/UUID request_id
+string reason
