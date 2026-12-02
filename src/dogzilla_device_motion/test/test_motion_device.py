@@ -1,8 +1,23 @@
+import hashlib
+import json
+import os
+import runpy
+import select
+import threading
 import time
 import uuid
+from contextlib import contextmanager
+from pathlib import Path
 
 import pytest
 import rclpy
+from rclpy.executors import SingleThreadedExecutor
+from rclpy.node import Node
+from rclpy.parameter import Parameter
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from unique_identifier_msgs.msg import UUID
+
+from dogzilla_capture_interfaces.msg import CaptureEvent, Feedback
 from dogzilla_interfaces.msg import (
     MotionCapabilities,
     MotionChallenge,
@@ -12,11 +27,6 @@ from dogzilla_interfaces.msg import (
     MotionTarget,
 )
 from dogzilla_interfaces.srv import BindMotionSession
-from rclpy.executors import SingleThreadedExecutor
-from rclpy.node import Node
-from rclpy.parameter import Parameter
-from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-from unique_identifier_msgs.msg import UUID
 
 
 def new_id():
@@ -30,6 +40,14 @@ class Peer:
         self.caps = []
         self.challenges = []
         self.receipts = []
+        self.events = []
+        self.feedback = []
+        node.create_subscription(
+            CaptureEvent, "/capture/device/events", self.events.append, 100
+        )
+        node.create_subscription(
+            Feedback, "/capture/device/feedback", self.feedback.append, 100
+        )
         latest = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
         node.create_subscription(
             MotionCapabilities,
@@ -78,14 +96,20 @@ class Peer:
 
 @pytest.fixture
 def peer(request):
-    from dogzilla_device_motion.node import MotionDevice
-
-    rclpy.init()
     from dogzilla_device_motion.backend import open_writer
 
     fixture_value = getattr(request, "param", {})
     overrides = fixture_value if isinstance(fixture_value, dict) else {}
     factory = open_writer if isinstance(fixture_value, dict) else fixture_value
+    with motion_peer(overrides, factory) as client:
+        yield client
+
+
+@contextmanager
+def motion_peer(overrides, factory):
+    from dogzilla_device_motion.node import MotionDevice
+
+    rclpy.init()
     namespace = "/motion_test_" + uuid.uuid4().hex
     node = MotionDevice(
         writer_factory=factory,
@@ -353,6 +377,30 @@ def test_failed_axis_blocks_next_nonzero_and_requires_new_stop(
     move = move_command(peer, 2, "forward_left_low")
     peer.move.publish(move)
     failed = await_stage(peer, move, stage)
+    identifier = str(uuid.UUID(bytes=bytes(move.command_id.uuid)))
+    event = peer.wait(
+        lambda: next(
+            (
+                e
+                for e in peer.events
+                if e.kind == "AXIS_WRITE" and e.request_id == identifier
+            ),
+            None,
+        )
+    )
+    assert event.session_id == str(uuid.UUID(bytes=bytes(peer.session.session_id.uuid)))
+    assert json.loads(event.detail)["written_bytes"] == count
+    assert event.chunks[0].op == "write_request" and bytes(
+        event.chunks[0].data
+    ) == bytes.fromhex("55 00 09 01 30 02 00 00 aa")
+    if count == 3:
+        assert event.chunks[1].op == "write" and bytes(
+            event.chunks[1].data
+        ) == bytes.fromhex("55 00 09")
+    elif stage == MotionReceipt.FAILED:
+        assert event.chunks[1].op == "write_failed_unknown_count"
+    else:
+        assert len(event.chunks) == 1
     assert [
         (w.axis, w.outcome, w.expected_bytes, w.written_bytes) for w in failed.writes
     ] == [(1, outcome, 9, count), (2, 0, 9, -1)]
@@ -587,8 +635,9 @@ def test_refresh_cannot_restart_segment_timer(peer):
 def test_device_radar_health_follows_scan_and_current_device_epoch(peer):
     import math
 
-    from dogzilla_interfaces.msg import RadarHealth
     from sensor_msgs.msg import LaserScan
+
+    from dogzilla_interfaces.msg import RadarHealth
 
     reports = []
     qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
@@ -669,3 +718,208 @@ def test_radar_driver_pid_exit_reports_distinct_fault(request):
         device.destroy_node()
         monitor.destroy_node()
         rclpy.shutdown()
+
+
+@pytest.mark.parametrize(
+    "peer",
+    [
+        {
+            "feedback_methods": "read_motor,read_imu_raw",
+            "feedback_period_ms": 12,
+            "feedback_budget_ms": 10,
+        }
+    ],
+    indirect=True,
+)
+def test_configured_owner_samples_selected_feedback_in_bound_session(peer):
+    peer.acquire()
+    session = str(uuid.UUID(bytes=bytes(peer.session.session_id.uuid)))
+    for method in ("read_motor", "read_imu_raw"):
+        sample = peer.wait(
+            lambda: next(
+                (
+                    f
+                    for f in peer.feedback
+                    if f.session_id == session and f.method == method and f.valid
+                ),
+                None,
+            )
+        )
+        assert sample.mono_start_ns <= sample.chunks[0].mono_ns <= sample.mono_end_ns
+        assert sample.sequence > 0 and sample.values and sample.chunks[-1].op == "read"
+
+
+def test_unconfigured_owner_records_missing_feedback_configuration(peer):
+    peer.acquire()
+    session = str(uuid.UUID(bytes=bytes(peer.session.session_id.uuid)))
+    disabled = peer.wait(
+        lambda: next(
+            (
+                e
+                for e in peer.events
+                if e.session_id == session and e.kind == "FEEDBACK_DISABLED"
+            ),
+            None,
+        )
+    )
+    assert set(json.loads(disabled.detail)["missing"]) == {
+        "feedback_methods",
+        "feedback_period_ms",
+        "feedback_budget_ms",
+    }
+    assert not peer.feedback
+
+
+@pytest.mark.parametrize("explicit_stop", [True, False], ids=["stop", "watchdog"])
+def test_owner_yields_unanswered_pty_query_to_four_axis_stop(explicit_stop):
+    from dogzilla_device_capture.vendor_adapter import (
+        VENDOR_SOURCE_SHA256,
+        VendorAdapter,
+    )
+    from dogzilla_device_motion.backend import VendorWriter
+
+    source = os.environ.get("DOGZILLA_VENDOR_SOURCE")
+    if not source:
+        pytest.skip(
+            "set DOGZILLA_VENDOR_SOURCE to pinned 3.1.9 for the PTY integration"
+        )
+    assert hashlib.sha256(Path(source).read_bytes()).hexdigest() == VENDOR_SOURCE_SHA256
+    factory = runpy.run_path(source)["DOGZILLA"]
+    master, slave = os.openpty()
+    halt = threading.Event()
+    hold = threading.Event()
+    held = threading.Event()
+    frames = []
+
+    def mcu():
+        wire = bytearray()
+        while not halt.is_set():
+            if not select.select([master], [], [], 0.01)[0]:
+                continue
+            wire.extend(os.read(master, 4096))
+            while len(wire) >= 9:
+                frame = bytes(wire[:9])
+                del wire[:9]
+                frames.append(frame)
+                if frame[3] != 2:
+                    continue
+                if hold.is_set():
+                    held.set()
+                else:
+                    time.sleep(0.002)
+                    os.write(master, bytes.fromhex("55 00 09 12 01 23 c0 00 aa"))
+
+    def open_pty(_):
+        return VendorWriter(
+            VendorAdapter(factory(port=os.ttyname(slave), baud=115200, verbose=False))
+        )
+
+    worker = threading.Thread(target=mcu)
+    worker.start()
+    try:
+        with motion_peer(
+            {
+                "backend": "vendor",
+                "peer_timeout_ms": 220,
+                "challenge_period_ms": 700,
+                "challenge_window_ms": 1500,
+                "feedback_period_ms": 15,
+                "feedback_budget_ms": 950,
+                "feedback_methods": "read_battery",
+            },
+            open_pty,
+        ) as peer:
+            peer.acquire()
+            boot = stop_all(peer, 1)
+            peer.stop.publish(boot)
+            await_stage(peer, boot, MotionReceipt.WRITTEN)
+            peer.wait(
+                lambda: any(s.valid and list(s.values) == [35.0] for s in peer.feedback)
+            )
+            move = move_command(peer, 2)
+            peer.move.publish(move)
+            motion = await_stage(peer, move, MotionReceipt.WRITTEN)
+            after_move = len(frames)
+            hold.set()
+            peer.wait(held.is_set)
+            if explicit_stop:
+                end = stop_all(peer, 3)
+                peer.stop.publish(end)
+                stopped = await_stage(peer, end, MotionReceipt.WRITTEN)
+            else:
+                stopped = peer.wait(
+                    lambda: next(
+                        (
+                            r
+                            for r in peer.receipts
+                            if r.device_initiated and r.stage == r.WRITTEN
+                        ),
+                        None,
+                    )
+                )
+                assert stopped.reason == "COMMAND_TIMEOUT"
+            sample = peer.wait(
+                lambda: next(
+                    (
+                        s
+                        for s in peer.feedback
+                        if s.mono_start_ns >= motion.end_ns and s.error == "interrupted"
+                    ),
+                    None,
+                )
+            )
+            assert sample.mono_end_ns <= stopped.begin_ns and not sample.valid
+            assert any(c.op == "write" and c.data[3] == 2 for c in sample.chunks)
+            command_id = str(uuid.UUID(bytes=bytes(stopped.command_id.uuid)))
+
+            def stop_events():
+                return [e for e in peer.events if e.request_id == command_id]
+
+            peer.wait(lambda: len(stop_events()) == 4)
+            events = stop_events()
+            sent = [bytes(c.data) for e in events for c in e.chunks if c.op == "write"]
+            assert [f[4] for f in sent] == [0x30, 0x31, 0x3C, 0x32]
+            peer.wait(
+                lambda: any(
+                    frames[i : i + 4] == sent
+                    for i in range(after_move, len(frames) - 3)
+                )
+            )
+    finally:
+        halt.set()
+        worker.join()
+        os.close(master)
+        os.close(slave)
+
+
+def test_query_backend_error_is_recorded_and_motion_owner_still_accepts_stop():
+    from dogzilla_device_motion.backend import MockWriter
+
+    class BrokenQuery(MockWriter):
+        def query(self, method, interrupt):
+            raise OSError("synthetic query failure")
+
+    with motion_peer(
+        {
+            "feedback_methods": "read_motor",
+            "feedback_period_ms": 10,
+            "feedback_budget_ms": 8,
+        },
+        lambda _: BrokenQuery(),
+    ) as peer:
+        peer.acquire()
+        event = peer.wait(
+            lambda: next(
+                (
+                    e
+                    for e in peer.events
+                    if e.kind == "FEEDBACK_DISABLED"
+                    and "synthetic query failure" in e.detail
+                ),
+                None,
+            )
+        )
+        assert json.loads(event.detail)["error"].startswith("OSError")
+        stop = stop_all(peer, 1)
+        peer.stop.publish(stop)
+        assert len(await_stage(peer, stop, MotionReceipt.WRITTEN).writes) == 4

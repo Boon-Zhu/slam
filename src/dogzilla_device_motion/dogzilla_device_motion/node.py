@@ -7,17 +7,11 @@ from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import asdict
+from itertools import cycle
 from threading import Condition, Event, Thread
 from time import monotonic_ns
 
 import rclpy  # type: ignore[import-untyped]
-from dogzilla_interfaces.msg import (  # type: ignore[import-untyped]
-    MotionCapabilities,
-    MotionChallenge,
-    MotionCommand,
-    MotionReceipt,
-)
-from dogzilla_interfaces.srv import BindMotionSession  # type: ignore[import-untyped]
 from rcl_interfaces.msg import ParameterDescriptor  # type: ignore[import-untyped]
 from rclpy.callback_groups import (  # type: ignore[import-untyped]
     MutuallyExclusiveCallbackGroup,
@@ -32,7 +26,16 @@ from rclpy.qos import (  # type: ignore[import-untyped]
 )
 from rclpy.signals import SignalHandlerOptions  # type: ignore[import-untyped]
 
+from dogzilla_interfaces.msg import (  # type: ignore[import-untyped]
+    MotionCapabilities,
+    MotionChallenge,
+    MotionCommand,
+    MotionReceipt,
+)
+from dogzilla_interfaces.srv import BindMotionSession  # type: ignore[import-untyped]
+
 from .backend import Writer, open_writer
+from .capture import CaptureStream
 from .execution import AXES, Execution
 from .radar import RadarMonitor
 from .settings import Settings
@@ -69,6 +72,7 @@ class MotionDevice(Node):  # type: ignore[misc]
         capabilities = self.create_publisher(MotionCapabilities, "capabilities", state)
         challenge = self.create_publisher(MotionChallenge, "command_challenge", latest)
         receipt = self.create_publisher(MotionReceipt, "receipt", 32)
+        self.capture = CaptureStream(self, settings)
         self.radar = RadarMonitor(self, settings, latest)
 
         def advertise(msg: MotionCapabilities) -> None:
@@ -141,7 +145,13 @@ class MotionDevice(Node):  # type: ignore[misc]
         except Exception as exc:
             self.get_logger().error(f"Device unavailable: {exc}")
             writer = None
-        engine = Execution(writer, settings, advertise, challenge, receipt)
+        engine = Execution(
+            writer, settings, advertise, challenge, receipt, self.capture.axis_write
+        )
+        query_error = ""
+        query_enabled = self.capture.configuration(None, writer is not None)
+        methods = cycle(settings.queries)
+        next_query = 0
         period = max(1, settings.challenge_period_ms or 1000) * 1_000_000
         next_heartbeat = 0
         try:
@@ -152,26 +162,51 @@ class MotionDevice(Node):  # type: ignore[misc]
                 if now >= next_heartbeat:
                     engine.heartbeat()
                     next_heartbeat = now + period
+                wake = min(next_heartbeat, engine.deadline or next_heartbeat)
+                work = None
                 with self._condition:
                     if self._closing:
                         break
                     if self._priority:
-                        kind, request, future = self._priority.popleft()
+                        work = self._priority.popleft()
                     elif self._movement:
-                        kind, request, future = self._movement
+                        work = self._movement
                         self._movement = None
-                    else:
-                        self._condition.wait(
-                            max(
-                                0,
-                                min(next_heartbeat, engine.deadline or next_heartbeat)
-                                - monotonic_ns(),
-                            )
-                            / 1e9
-                        )
+                    elif not query_enabled or now < next_query:
+                        if query_enabled:
+                            wake = min(wake, next_query)
+                        self._condition.wait(max(0, wake - monotonic_ns()) / 1e9)
                         continue
+                if work is None:
+                    assert writer is not None
+                    until = min(
+                        wake, monotonic_ns() + settings.feedback_budget_ms * 1_000_000
+                    )
+                    method = next(methods)
+                    try:
+                        sample = writer.query(
+                            method, lambda: self._query_interrupted(until)
+                        )
+                    except Exception as exc:
+                        query_error = f"{type(exc).__name__}: {exc} ({method})"
+                        query_enabled = self.capture.configuration(
+                            engine.session, True, query_error
+                        )
+                    else:
+                        self.capture.record(engine.session, sample)
+                    next_query = (
+                        monotonic_ns() + settings.feedback_period_ms * 1_000_000
+                    )
+                    continue
+                kind, request, future = work
                 if future is not None:
-                    future.set_result(engine.bind(request))
+                    previous = engine.session
+                    result = engine.bind(request)
+                    if engine.session != previous:
+                        self.capture.configuration(
+                            engine.session, writer is not None, query_error
+                        )
+                    future.set_result(result)
                 else:
                     engine.command(
                         request, kind == "stop", lambda: self._interrupted(engine)
@@ -200,6 +235,15 @@ class MotionDevice(Node):  # type: ignore[misc]
             if writer:
                 writer.close()
 
+    def _query_interrupted(self, until: int) -> bool:
+        with self._condition:
+            return bool(
+                self._closing
+                or self._priority
+                or self._movement
+                or monotonic_ns() >= until
+            )
+
     def _interrupted(self, engine: Execution) -> bool:
         with self._condition:
             return self._closing or any(
@@ -215,6 +259,8 @@ class MotionDevice(Node):  # type: ignore[misc]
             self._closing = True
             self._condition.notify_all()
         self._thread.join()
+        if self.context.ok():
+            self.capture.drain()
         self.radar.close()
         super().destroy_node()
 

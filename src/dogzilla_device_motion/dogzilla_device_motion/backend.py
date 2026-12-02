@@ -1,8 +1,10 @@
 """Inspect actual serial counts from the exclusive capture adapter."""
 
+from collections.abc import Callable
 from typing import Protocol
 
-from dogzilla_device_capture.contracts import DeviceError
+from dogzilla_device_capture.contracts import DeviceError, Feedback, SerialChunk
+from dogzilla_device_capture.mock_device import MockDevice
 from dogzilla_device_capture.vendor_adapter import VendorAdapter, open_vendor_device
 
 from dogzilla_interfaces.msg import AxisWrite as Axis  # type: ignore[import-untyped]
@@ -16,26 +18,41 @@ AXIS_REGISTERS = {
 }
 
 
+WriteResult = tuple[Axis, tuple[SerialChunk, ...]]
+
+
 class Writer(Protocol):
-    def write(self, axis: int, value: int) -> Axis: ...
+    def write(self, axis: int, value: int) -> WriteResult: ...
+    def query(self, method: str, interrupt: Callable[[], bool]) -> Feedback: ...
     def close(self) -> None: ...
 
 
 class MockWriter:
     """Synthetic backend. No serial import or device open is needed."""
 
-    def write(self, axis: int, value: int) -> Axis:
-        return Axis(axis=axis, expected_bytes=9, written_bytes=9, outcome=Axis.COMPLETE)
+    def __init__(self) -> None:
+        self.device = MockDevice()
+
+    def query(self, method: str, interrupt: Callable[[], bool]) -> Feedback:
+        return self.device.query(method, interrupt)
+
+    def write(self, axis: int, value: int) -> WriteResult:
+        return Axis(
+            axis=axis, expected_bytes=9, written_bytes=9, outcome=Axis.COMPLETE
+        ), ()
 
     def close(self) -> None:
-        pass
+        self.device.close()
 
 
 class VendorWriter:
     def __init__(self, adapter: VendorAdapter) -> None:
         self.adapter = adapter
 
-    def write(self, axis: int, value: int) -> Axis:
+    def query(self, method: str, interrupt: Callable[[], bool]) -> Feedback:
+        return self.adapter.query(method, interrupt)
+
+    def write(self, axis: int, value: int) -> WriteResult:
         name, register = AXIS_REGISTERS[axis]
         failed = False
         try:
@@ -49,7 +66,7 @@ class VendorWriter:
             axis=axis, expected_bytes=9, written_bytes=-1, outcome=Axis.UNKNOWN
         )
         if len(requests) != 1 or len(requests[0]) != 9 or requests[0][4] != register:
-            return result
+            return result, chunks
         if len(writes) == 1 and requests[0].startswith(writes[0]):
             result.written_bytes = len(writes[0])
             if result.written_bytes < 9:
@@ -60,7 +77,7 @@ class VendorWriter:
                 result.outcome = Axis.FAILED
         elif failed and any(c.op == "write_failed_unknown_count" for c in chunks):
             result.outcome = Axis.FAILED
-        return result
+        return result, chunks
 
     def close(self) -> None:
         self.adapter.close()

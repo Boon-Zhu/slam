@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterable
 from time import monotonic_ns
 from uuid import uuid4
 
+from dogzilla_device_capture.contracts import SerialChunk
 from unique_identifier_msgs.msg import UUID  # type: ignore[import-untyped]
 
 from dogzilla_interfaces.msg import (  # type: ignore[import-untyped]
@@ -56,8 +57,10 @@ class Execution:
         advertise: Callable[[MotionCapabilities], None],
         challenge: Callable[[MotionChallenge], None],
         receipt: Callable[[Receipt], None],
+        record_write: Callable[[MotionCommand, Axis, tuple[SerialChunk, ...]], None],
     ) -> None:
         self.writer = writer
+        self.record_write = record_write
         self.advertise = advertise
         self.publish_challenge = challenge
         self.publish_receipt = receipt
@@ -283,11 +286,13 @@ class Execution:
                 )
                 continue
             try:
-                result = self.writer.write(axis, value)
+                result, chunks = self.writer.write(axis, value)
             except Exception:
+                chunks = ()
                 result = Axis(
                     axis=axis, outcome=Axis.FAILED, expected_bytes=9, written_bytes=-1
                 )
+            self.record_write(cmd, result, chunks)
             writes.append(result)
             if result.outcome != Axis.COMPLETE:
                 abort = (
