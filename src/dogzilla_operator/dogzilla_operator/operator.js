@@ -89,9 +89,14 @@ $("claim").onclick = () => act("claim");
 $("stop").onclick = () => { forget(); act("stop"); };
 $("settled").onclick = () => act("settled", {command_id: status.stop.command_id});
 $("rear").onclick = () => act("ack_rear", {alert_id: status.pending_rear_ack});
-$("radar").onclick = () => {
-  if (confirm("已现场确认雷达故障，并授权本次降级操作？"))
-    act("confirm_radar", {alert_id: status.radar_fault_id, human_authorization_id: crypto.randomUUID()});
+$("radar").onclick = async () => {
+  const context = {session_id: status.session?.session_id, alert_id: status.radar_fault_id};
+  if (!confirm("已现场确认雷达故障，并授权本次降级操作？")) return;
+  try {
+    const review = await api("radar_review", context);
+    if (!review.ok) { $("reason").textContent = review.reason; return; }
+    await act("confirm_radar", {...context, review_id: review.review_id, human_authorization_id: crypto.randomUUID()});
+  } catch(error) { fail(error); }
 };
 function loseFocus() {
   forget();
