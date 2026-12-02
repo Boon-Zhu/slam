@@ -105,12 +105,18 @@ class ProtectionNode(Node):
         self.create_timer(
             period_ms / 1000, self._tick, clock=Clock(clock_type=ClockType.STEADY_TIME)
         )
-        self.status_pub.publish(self.core.status())
+        self.status_pub.publish(self._status())
+
+    def _status(self) -> MotionStatus:
+        state = self.core.status()
+        if not self.device.service_is_ready():
+            state.bind_token = NIL
+        return state
 
     def _update(self, callback: Callable[[Any], None]) -> Callable[[Any], None]:
         def receive(msg: Any) -> None:
             callback(msg)
-            self.status_pub.publish(self.core.status())
+            self.status_pub.publish(self._status())
 
         return receive
 
@@ -216,7 +222,7 @@ class ProtectionNode(Node):
     ) -> OperatorEvent.Response:
         res.event_id = req.event_id
         res.accepted, res.reason = self.core.event(req)
-        self.status_pub.publish(self.core.status())
+        self.status_pub.publish(self._status())
         return res
 
     def _scan(self, msg: LaserScan) -> None:
@@ -261,7 +267,7 @@ class ProtectionNode(Node):
         if now < self.next_challenge:
             return
         self.next_challenge = now + max(1, self.cfg.challenge_period_ms or 100) * MS
-        status = self.core.status()
+        status = self._status()
         self.status_pub.publish(status)
         if status.session.session_id != NIL and self.cfg.valid():
             self.input_pub.publish(self.core.challenge(MotionChallenge.INPUT))
@@ -276,6 +282,8 @@ def main(args: list[str] | None = None) -> None:
     node = ProtectionNode()
     try:
         rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
     finally:
         node.destroy_node()
         if rclpy.ok():

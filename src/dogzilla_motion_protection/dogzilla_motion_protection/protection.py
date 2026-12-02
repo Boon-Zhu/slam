@@ -223,7 +223,12 @@ class Protection:
         self._stop(reason)
 
     def _stop(
-        self, reason: str, command_id: UUID | None = None, successor: int = T.NONE
+        self,
+        reason: str,
+        command_id: UUID | None = None,
+        successor: int = T.NONE,
+        *,
+        revoked_operation: UUID | None = None,
     ) -> None:
         self.reason = reason
         if (
@@ -237,7 +242,9 @@ class Protection:
             session=self.session,
             sequence=self.sequence,
             command_id=command_id or new_id(),
-            operation_id=self.operation,
+            operation_id=revoked_operation
+            if revoked_operation is not None
+            else self.operation,
             capability_revision=self.cap.revision,
             target=T(kind=T.STOP_MOVEMENT if successor == T.TREAD else T.STOP_ALL),
             successor_kind=successor,
@@ -425,7 +432,9 @@ class Protection:
             self.local_alerts.clear()
         return MotionStatus(
             session=self.session,
-            bind_token=self.token,
+            bind_token=self.token
+            if self.cap.version == 1 and self.now() < self.cap_until
+            else NIL,
             sequence=self.status_sequence,
             ready=ready,
             recovery_required=self.recovery,
@@ -839,13 +848,21 @@ class Protection:
 
     def _event(self, req: OperatorEvent.Request) -> str:
         if req.kind == OperatorEvent.Request.STOP_OPERATION:
-            if req.operation_id != self.operation:
+            if self.operation != NIL and req.operation_id != self.operation:
                 return "STALE_OPERATION"
+            # The neutral snapshot or a protective stop may have arrived first.
+            # Fence the cancelled operation, including movement still in transit.
+            if req.operation_id != NIL:
+                self.retired.add(key(req.operation_id))
             ident = uuid.UUID(bytes=key(req.event_id))
             stop_id = uuid.uuid5(
                 uuid.NAMESPACE_URL, "urn:dogzilla:operator-stop:" + str(ident)
             )
-            self._stop("RELEASED", UUID(uuid=list(stop_id.bytes)))
+            self._stop(
+                "RELEASED",
+                UUID(uuid=list(stop_id.bytes)),
+                revoked_operation=req.operation_id,
+            )
             self._retire()
             return "OK"
         if req.requester_id != self.session.owner_id:

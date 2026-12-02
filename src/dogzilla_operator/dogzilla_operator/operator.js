@@ -15,7 +15,8 @@ async function api(action, data = {}) {
 function paint() {
   $("connection").textContent = "本入口 " + status.connection + "　持权入口 " + (status.owner || "无");
   $("ready").textContent = status.ready ? "控制链就绪" : "控制链未就绪";
-  $("reason").textContent = [status.reason, ...(status.alerts || []).map(a => a.code + " " + a.note),
+  $("reason").textContent = [status.reason, ...(status.reporting === "A_REPORT_STALE" ? ["设备错误上报已过期"] : []),
+    ...(status.alerts || []).map(a => a.code + " " + a.note),
     ...(status.active_holds || []).map(a => a.code)].join("　");
   $("settled").hidden = !status.stop?.written || Boolean(status.stop?.observed_by);
   $("rear").hidden = !status.pending_rear_ack || status.pending_rear_ack === nil;

@@ -121,7 +121,13 @@ class RosProtection:
         now = monotonic_ns()
         status_fresh = bool(self.status_at and now - self.status_at < self.status_ns)
         caps_fresh = bool(self.cap_at and now - self.cap_at < self.status_ns)
-        self.state.reporting = "CURRENT" if caps_fresh else "A_REPORT_STALE"
+        reporting = "CURRENT" if caps_fresh else "A_REPORT_STALE"
+        if self.cap_at and reporting != self.state.reporting:
+            self.node.get_logger().info(
+                f"{reporting} device_epoch={self.state.device_epoch} "
+                f"session_id={self.current.get('session_id', NIL)}"
+            )
+        self.state.reporting = reporting
         # Loss of only the direct A report is displayed. C independently checks C→A.
         self.state.ready = bool(
             status_fresh
@@ -201,6 +207,10 @@ class RosProtection:
     def _receipt(self, value: Record) -> None:
         if value["session"] != self.current:
             return
+        if value["device_initiated"] and value["stop_scope"] == 5:
+            # A originates this stop outside C's command sequence space.
+            self.state.device_stop = value
+            return
         if value["command_id"] == self.stop_id and (
             not self.stop_receipt or self.stop_receipt["stage"] < 4
         ):
@@ -271,7 +281,7 @@ class RosProtection:
         self.state.bind_failed = False
         self.challenged = None
         self.pending.clear()
-        self.state.command, self.state.receipt = {}, {}
+        self.state.command, self.state.receipt, self.state.device_stop = {}, {}, {}
         self.sequence = 0
         request = BindMotionSession.Request()
         set_message_fields(
