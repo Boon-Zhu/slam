@@ -83,20 +83,66 @@ def test_formal_round_observes_existing_sources_and_seals_without_motion_owner(
                 break
         else:
             pytest.fail("synthetic scan never written")
-        from dogzilla_capture_interfaces.msg import CaptureEvent, SerialChunk
+        from uuid import uuid4
+
+        from dogzilla_capture_interfaces.msg import CaptureEvent, Feedback, SerialChunk
+        from dogzilla_interfaces.msg import AxisWrite, MotionCommand, MotionReceipt
+        from unique_identifier_msgs.msg import UUID
 
         # A sensor evidence publisher starts after discovery. Its fixed subscription
         # must already exist; no legacy control service is provided.
         events = fixture.create_publisher(CaptureEvent, "/capture/device/events", 10)
-        wait_until = time.monotonic() + 2
-        while not events.get_subscription_count() and time.monotonic() < wait_until:
-            time.sleep(0.02)
-        assert events.get_subscription_count()
+        feedback = fixture.create_publisher(Feedback, "/capture/device/feedback", 10)
+        commands = fixture.create_publisher(MotionCommand, "/motion/command", 10)
+        receipts = fixture.create_publisher(MotionReceipt, "/motion/receipt", 32)
+        for publisher in (events, feedback, commands, receipts):
+            wait_until = time.monotonic() + 2
+            while (
+                not publisher.get_subscription_count() and time.monotonic() < wait_until
+            ):
+                time.sleep(0.02)
+            assert publisher.get_subscription_count()
+        sid, cid = uuid4(), uuid4()
+        command = MotionCommand(command_id=UUID(uuid=list(cid.bytes)))
+        command.session.session_id = UUID(uuid=list(sid.bytes))
+        commands.publish(command)
+        write = AxisWrite(
+            axis=AxisWrite.X,
+            outcome=AxisWrite.SHORT_WRITE,
+            expected_bytes=3,
+            written_bytes=2,
+        )
+        receipts.publish(
+            MotionReceipt(
+                session=command.session,
+                command_id=command.command_id,
+                stage=MotionReceipt.FAILED,
+                writes=[write],
+            )
+        )
+        feedback.publish(
+            Feedback(
+                session_id=str(sid),
+                method="read_motor",
+                valid=False,
+                error="query_interrupted",
+            )
+        )
+        feedback.publish(Feedback(method="read_battery", valid=True, values=[99.0]))
         events.publish(
             CaptureEvent(
-                session_id="s",
-                request_id="c",
+                session_id=str(sid),
+                request_id=str(cid),
                 kind="AXIS_WRITE",
+                detail=json.dumps(
+                    {
+                        "backend": "vendor",
+                        "axis": 1,
+                        "outcome": 2,
+                        "expected_bytes": 3,
+                        "written_bytes": 2,
+                    }
+                ),
                 chunks=[
                     SerialChunk(op="write_request", data=[1, 2, 3]),
                     SerialChunk(op="write", data=[1, 2]),
@@ -140,7 +186,12 @@ def test_formal_round_observes_existing_sources_and_seals_without_motion_owner(
         assert summary["serial_evidence"]["/capture/device/events"][
             "bytes_by_operation"
         ] == {"write_request": 3, "write": 2}
-        assert "/capture/device/feedback" in audit["missing_topics"]
+        assert summary["axis_writes"]["matched_command"] == 1
+        assert summary["axis_writes"]["matched_receipt_axis"] == 1
+        assert summary["axis_writes"]["events_by_backend"] == {"vendor": 1}
+        assert summary["axis_writes"]["observed_vendor_tx_bytes"] == 2
+        assert summary["feedback"] == {"read_motor:invalid": 1, "read_battery:valid": 1}
+        assert summary["feedback_sessions"] == {str(sid): 1, "unbound": 1}
         assert summary["analysis_completed"] and "ok" not in summary
         assert not summary["completeness"]["all_listed_topics_have_messages"]
         assert not summary["completeness"]["all_scan_headers_have_health"]

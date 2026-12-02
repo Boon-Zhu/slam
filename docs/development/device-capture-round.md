@@ -114,7 +114,7 @@ capture-round --root "$CAPTURE_ROOT" observe --round-id "$ROUND_ID" \
   --stale-after-s "$SOURCE_STALE_S"
 ```
 
-`ROUND_ID` 使用本轮唯一身份，`CAPTURE_ROOT` 使用实际持久挂载的目录。磁盘预算和观测时限由本轮部署提供。合成运行显式加 `--synthetic`。采集目录为 `$CAPTURE_ROOT/$ROUND_ID`；同名目录会拒绝覆盖。前台进程应由 D 或现场终端管理。只有 `recorder_health.json` 中 `ready=true` 且本轮预期来源就绪才可作为录制就绪回执。来源集合含正式协议话题、扫描、TF、相机、A 的原始写入事件 `/capture/device/events`、查询结果 `/capture/device/feedback` 以及启动时发现的其余话题。报告的 `serial_evidence` 对请求、已写、接收和失败未知等操作分别统计片段与字节；`feedback` 按查询方法列出有效／无效条数。缺少预算或现场条件而未采的反馈保留缺项。录制器失败由 D 观察进程退出并经正式保护链处理。结束运动和收尾观察后向录制进程发送 SIGINT；录制器关闭 SQLite、核对每个话题数量、记录空话题，随后生成封存清单。SIGKILL 或断电后的未封存目录保留供人工检查。
+`ROUND_ID` 使用本轮唯一身份，`CAPTURE_ROOT` 使用实际持久挂载的目录。磁盘预算和观测时限由本轮部署提供。合成运行显式加 `--synthetic`。采集目录为 `$CAPTURE_ROOT/$ROUND_ID`；同名目录会拒绝覆盖。前台进程应由 D 或现场终端管理。只有 `recorder_health.json` 中 `ready=true` 且本轮预期来源就绪才可作为录制就绪回执。来源集合含正式协议话题、扫描、TF、相机、A 的原始写入事件 `/capture/device/events`、查询结果 `/capture/device/feedback` 以及启动时发现的其余话题。报告的 `serial_evidence` 对请求、已写、接收和失败未知等操作分别统计片段与字节；`feedback` 按查询方法列出有效／无效条数。每个 `AXIS_WRITE` 的 session_id 和 request_id 分别关联运动会话和命令 UUID，报告用这两个 ID 匹配 command/stop，再按 axis、outcome、expected_bytes、written_bytes 匹配回执中的逐轴记录。detail 的 backend 为 mock 时保留模拟结果；实际 TX 计数只累计 vendor 事件的 write 片段，written_bytes 为 −1 时另计未知。`feedback_sessions` 保留绑定会话和绑定前的空会话（unbound），`feedback_disabled` 汇总未启用原因。缺少预算或现场条件而未采的反馈保留缺项。录制器失败由 D 观察进程退出并经正式保护链处理。结束运动和收尾观察后向录制进程发送 SIGINT；录制器关闭 SQLite、核对每个话题数量、记录空话题，随后生成封存清单。SIGKILL 或断电后的未封存目录保留供人工检查。
 
 `platform.json` 保存运行位置、可用字节、架构、ROS 发行版和容器内 dpkg 依赖版本；缺失依赖报告为 null。宿主挂载映射、镜像身份、现场参数来源另由部署记录提供。封存后复用前文的 `capture-round-archive export/verify/replay`。机器可读消费报告打印到 stdout，可重定向到副本的 `verification/`。
 

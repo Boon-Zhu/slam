@@ -7,6 +7,7 @@ from collections import Counter, defaultdict
 from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from uuid import UUID
 
 import yaml  # type: ignore[import-untyped]
 
@@ -102,6 +103,96 @@ def forward_gaps(sample: "Scan", max_gap: float) -> tuple[float, Counter[str]]:
     return round(math.degrees(max(gap, half - last)), 5), counts
 
 
+def serial_report(bag: Path) -> dict[str, Any]:
+    """Correlate A evidence with independent recorded protocol traffic by both IDs."""
+    feedback: Counter[str] = Counter()
+    sessions: Counter[str] = Counter()
+    disabled: Counter[str] = Counter()
+    chunks: dict[str, Counter[str]] = defaultdict(Counter)
+    byte_counts: dict[str, Counter[str]] = defaultdict(Counter)
+    commands: set[tuple[str, str]] = set()
+    receipts: dict[tuple[str, str], set[tuple[int, ...]]] = defaultdict(set)
+    for topic, msg, _ in messages(
+        bag, ("/motion/command", "/motion/stop", "/motion/receipt")
+    ):
+        key = (
+            str(UUID(bytes=bytes(msg.session.session_id.uuid))),
+            str(UUID(bytes=bytes(msg.command_id.uuid))),
+        )
+        if topic == "/motion/receipt":
+            receipts[key].update(
+                (w.axis, w.outcome, w.expected_bytes, w.written_bytes)
+                for w in msg.writes
+            )
+        else:
+            commands.add(key)
+    axes: Counter[str] = Counter()
+    backends: Counter[str] = Counter()
+    outcomes: Counter[int] = Counter()
+    for topic, msg, _ in messages(
+        bag, ("/capture/device/events", "/capture/device/feedback")
+    ):
+        for chunk in msg.chunks:
+            chunks[topic][chunk.op] += 1
+            byte_counts[topic][chunk.op] += len(chunk.data)
+        if topic == "/capture/device/feedback":
+            feedback[msg.method + (":valid" if msg.valid else ":invalid")] += 1
+            sessions[msg.session_id or "unbound"] += 1
+        elif msg.kind == "FEEDBACK_DISABLED":
+            disabled[msg.detail] += 1
+        elif msg.kind == "AXIS_WRITE":
+            axes["total_events"] += 1
+            try:
+                info = json.loads(msg.detail)
+                write = tuple(
+                    info[k]
+                    for k in ("axis", "outcome", "expected_bytes", "written_bytes")
+                )
+                backend = info["backend"]
+                if not all(type(v) is int for v in write) or not isinstance(
+                    backend, str
+                ):
+                    raise ValueError("invalid axis record")
+            except (KeyError, ValueError, TypeError):
+                axes["malformed_detail"] += 1
+                continue
+            key = (msg.session_id, msg.request_id)
+            axes["matched_command" if key in commands else "no_matching_command"] += 1
+            axes[
+                "matched_receipt_axis"
+                if write in receipts.get(key, set())
+                else "no_matching_receipt_axis"
+            ] += 1
+            backends[backend] += 1
+            outcomes[write[1]] += 1
+            if write[3] < 0:
+                axes["unknown_written_count"] += 1
+            if backend == "vendor":
+                observed = [c for c in msg.chunks if c.op == "write"]
+                if observed:
+                    axes["vendor_events_with_write_chunk"] += 1
+                    axes["observed_vendor_tx_bytes"] += sum(
+                        len(c.data) for c in observed
+                    )
+    return {
+        "feedback": dict(feedback),
+        "feedback_sessions": dict(sessions),
+        "feedback_disabled": dict(disabled),
+        "axis_writes": {
+            **axes,
+            "events_by_backend": dict(backends),
+            "events_by_outcome_code": dict(outcomes),
+        },
+        "serial_evidence": {
+            topic: {
+                "chunks_by_operation": dict(chunks[topic]),
+                "bytes_by_operation": dict(byte_counts[topic]),
+            }
+            for topic in ("/capture/device/events", "/capture/device/feedback")
+        },
+    }
+
+
 def consume(directory: Path, max_gap: float, bundle: Path | None) -> dict[str, Any]:
     from dogzilla_motion_protection.clearance import Scan
     from rclpy.duration import Duration  # type: ignore[import-untyped]
@@ -150,28 +241,15 @@ def consume(directory: Path, max_gap: float, bundle: Path | None) -> dict[str, A
     base_ancestry = observed_ancestry("base_link")
     health_headers = set()
     health_reasons: Counter[str] = Counter()
-    feedback: Counter[str] = Counter()
-    serial_chunks: dict[str, Counter[str]] = defaultdict(Counter)
-    serial_bytes: dict[str, Counter[str]] = defaultdict(Counter)
-    for topic, msg, _ in messages(
-        bag,
-        ("/motion/radar_health", "/capture/device/feedback", "/capture/device/events"),
-    ):
-        if topic.startswith("/capture/device/"):
-            for chunk in msg.chunks:
-                serial_chunks[topic][chunk.op] += 1
-                serial_bytes[topic][chunk.op] += len(chunk.data)
-            if topic.endswith("feedback"):
-                feedback[msg.method + (":valid" if msg.valid else ":invalid")] += 1
-        else:
-            health_reasons[msg.reason] += 1
-            if msg.has_scan:
-                health_headers.add(
-                    (
-                        msg.scan_header.frame_id,
-                        Time.from_msg(msg.scan_header.stamp).nanoseconds,
-                    )
+    for _, msg, _ in messages(bag, ("/motion/radar_health",)):
+        health_reasons[msg.reason] += 1
+        if msg.has_scan:
+            health_headers.add(
+                (
+                    msg.scan_header.frame_id,
+                    Time.from_msg(msg.scan_header.stamp).nanoseconds,
                 )
+            )
     tf_counts: Counter[str] = Counter()
     c_counts: Counter[str] = Counter()
     arcs = []
@@ -332,14 +410,7 @@ def consume(directory: Path, max_gap: float, bundle: Path | None) -> dict[str, A
         "round_id": receipt["round_id"],
         "manifest_sha256": receipt["manifest_sha256"],
         "inspection": inspection,
-        "feedback": dict(feedback),
-        "serial_evidence": {
-            topic: {
-                "chunks_by_operation": dict(serial_chunks[topic]),
-                "bytes_by_operation": dict(serial_bytes[topic]),
-            }
-            for topic in ("/capture/device/events", "/capture/device/feedback")
-        },
+        **serial_report(bag),
         "health_reasons": dict(health_reasons),
         "platform": json.loads(platform_file.read_text())
         if platform_file.exists()

@@ -37,6 +37,11 @@ def chain(tmp_path):
 
 
 def test_operator_sees_protected_candidate_and_matching_device_writes(chain):
+    publishers = chain.node.get_publishers_info_by_topic(
+        chain.ns + "/motion/radar_health"
+    )
+    assert [p.node_name for p in publishers] == ["motion_device"]
+
     assert chain.input()["ready"]
     op = chain.input("forward_low")["operation_id"]
     state = chain.wait_status(
@@ -221,8 +226,8 @@ def test_upstream_receiver_times_out_even_without_device_motion(chain, lost):
     # upstream receiver observable even if normally A's shorter lease wins first.
     chain.front = True
     chain.input()
-    required = chain.sequence + 2
-    until(lambda: chain.sequence >= required)
+    required = chain.scan_count + 2
+    until(lambda: chain.scan_count >= required)
     op = chain.input("forward_low")["operation_id"]
     chain.wait_status(lambda s: s["reason"] == "TREAD_SPACE_UNKNOWN")
     assert not chain.messages["command"]

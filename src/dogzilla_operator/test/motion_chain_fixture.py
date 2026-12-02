@@ -17,7 +17,6 @@ from dogzilla_interfaces.msg import (
     MotionCommand,
     MotionReceipt,
     OperationInput,
-    RadarHealth,
 )
 from dogzilla_operator.operator_cli import OperatorClient
 from geometry_msgs.msg import TransformStamped
@@ -61,6 +60,9 @@ PROTECTION = {
 }
 DEVICE = {
     "backend": "mock",
+    "radar_max_age_ms": 600,
+    "radar_period_ms": 50,
+    "radar_max_invalid_arc_rad": 0.03,
     "challenge_period_ms": 80,
     "challenge_window_ms": 650,
     "peer_timeout_ms": 900,
@@ -79,8 +81,7 @@ class Chain:
         self.node = rclpy.create_node("fixture", namespace=self.ns)
         self.executor = SingleThreadedExecutor()
         self.executor.add_node(self.node)
-        self.epoch = None
-        self.sequence = 0
+        self.scan_count = 0
         self.rear = False
         self.front = False
         self.paused = set()
@@ -101,8 +102,6 @@ class Chain:
 
             def forward(value, key=key, pub=pub):
                 self.messages[key].append(value)
-                if key == "capabilities":
-                    self.epoch = value.device_epoch
                 if key not in self.paused:
                     pub.publish(value)
 
@@ -112,9 +111,6 @@ class Chain:
             MotionReceipt, "motion/receipt", self.messages["receipt"].append, 32
         )
         self.scan_pub = self.node.create_publisher(LaserScan, "scan", latest)
-        self.radar_pub = self.node.create_publisher(
-            RadarHealth, "motion/radar_health", latest
-        )
         self.frame = "laser_" + uuid4().hex
         tf = TransformStamped()
         tf.header.frame_id = "base_link"
@@ -128,8 +124,6 @@ class Chain:
         self.worker.start()
 
     def scan(self):
-        if self.epoch is None:
-            return
         msg = LaserScan()
         msg.header.frame_id = self.frame
         msg.header.stamp = self.node.get_clock().now().to_msg()
@@ -142,17 +136,8 @@ class Chain:
             msg.ranges[0] = 0.12
         if self.front:
             msg.ranges[180] = 0.10
-        self.sequence += 1
         self.scan_pub.publish(msg)
-        self.radar_pub.publish(
-            RadarHealth(
-                device_epoch=self.epoch,
-                sequence=self.sequence,
-                health=RadarHealth.HEALTHY,
-                has_scan=True,
-                scan_header=msg.header,
-            )
-        )
+        self.scan_count += 1
 
     def start(self, package, executable, ns, args=(), parameters=None, remaps=()):
         binary = Path(get_package_prefix(package)) / "lib" / package / executable
@@ -174,6 +159,7 @@ class Chain:
             self.ns + "/motion",
             parameters=DEVICE,
             remaps=(
+                "/scan:=" + self.ns + "/scan",
                 "command:=" + self.ns + "/relay/command",
                 "stop:=" + self.ns + "/relay/stop",
             ),
