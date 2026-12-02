@@ -110,6 +110,11 @@ def test_formal_round_observes_existing_sources_and_seals_without_motion_owner(
         )
         assert result.returncode == 0, result.stderr
         summary = json.loads(result.stdout)
+        assert summary["analysis_completed"] and "ok" not in summary
+        assert not summary["completeness"]["all_listed_topics_have_messages"]
+        assert not summary["completeness"]["all_scan_headers_have_health"]
+        assert summary["completeness"]["all_scan_time_transforms_unambiguous"]
+        assert summary["field_acceptance"] == "not_evaluated"
         assert summary["scan_time_tf"]["conflicting_children"] == ["camera"]
         assert summary["scan_time_tf"]["available"] == audit["topics"]["/scan"]["count"]
         assert (

@@ -574,6 +574,8 @@ def main(argv: list[str] | None = None) -> int:
         else:
             result = replay_export(args.directory)
         print(json.dumps(result, ensure_ascii=False, indent=2))
+        if args.command == "consumers":
+            return 0 if result["analysis_completed"] else 1
         return 0 if result["ok"] else 1
     except (OSError, ValueError, ArchiveError, subprocess.SubprocessError) as exc:
         print(

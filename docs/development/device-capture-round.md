@@ -123,7 +123,7 @@ capture-round-archive consumers --directory "$EXPORTED_ROUND" \
   --max-ray-gap-rad "$ANALYSIS_GAP_RAD" --mapping-bundle "$VERIFIED_B_BUNDLE"
 ```
 
-此命令先校验采集清单和 SQLite。它按扫描的 header 时间在完整轮次的 tf2 缓存里查询 `base_link`，列出静动混用、多父或静态值变化的子坐标系，并附 TF 话题发布者的图快照。新录制每约 0.5 秒比较端点 GID 并记录变化。Humble SQLite 不保存逐条消息发布者身份，快照间也可能出现未观察到的变更。多个端点共用 TF 话题时，边的归属须补充部署或独立逐消息证据。
+该命令退出码 0 和顶层 `analysis_completed=true` 表示报告生成完成。`completeness` 逐项记录扫描时刻 TF、健康头匹配、正式话题／传感器有无数据、测距完整帧数及 B 地图包状态；`field_acceptance` 单列为 `not_evaluated`。该命令先校验采集清单和 SQLite。它按扫描的 header 时间在完整轮次的 tf2 缓存里查询 `base_link`，列出静动混用、多父或静态值变化的子坐标系，并附 TF 话题发布者的图快照。新录制每约 0.5 秒比较端点 GID 并记录变化。Humble SQLite 不保存逐条消息发布者身份，快照间也可能出现未观察到的变更。多个端点共用 TF 话题时，边的归属须补充部署或独立逐消息证据。
 
 C 读取使用正式 `Scan.minimum`，分别输出前半圈、后半圈、全周净空是否有完整测距。缺少健康匹配与时效的历史扫描只验证离线数据输入。每帧的前向最大连续未知角由有效射线各自覆盖一个角度桶、裁到机身前向 ±90° 后取补集计算；分位数采用最近秩。另计 `2π−(N−1)|增量|` 大于分析上限或首尾重叠超容差的帧数，该数描述首末射线中心间距。A 的 `radar_max_invalid_arc_rad`、C 的净空条件与离线分析的 `--max-ray-gap-rad` 具有各自语义。B 的可选地图包按轮次 ID、原生图、PGM 和 YAML 的 SHA-256 核对，包中 readback 来源于 B；省略参数时明确记录未提供结果。独立 B 运行日志建立输入 bag 与输出地图的来源关联。
 

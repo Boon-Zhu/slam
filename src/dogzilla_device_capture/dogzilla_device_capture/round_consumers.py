@@ -176,6 +176,8 @@ def consume(directory: Path, max_gap: float, bundle: Path | None) -> dict[str, A
         if stamp.nanoseconds <= 0 or not frame:
             tf_counts["invalid_header"] += 1
             continue
+        if (frame, stamp.nanoseconds) in health_headers:
+            c_counts["matching_health_header"] += 1
         try:
             rotation = buffer.lookup_transform_core(
                 "base_link", frame, stamp
@@ -223,8 +225,6 @@ def consume(directory: Path, max_gap: float, bundle: Path | None) -> dict[str, A
         ):
             _, known = sample.minimum(direction, max_gap)
             c_counts[name + ("_known" if known else "_unknown")] += 1
-        if (frame, stamp.nanoseconds) in health_headers:
-            c_counts["matching_health_header"] += 1
 
     graph_samples = []
     if (directory / "tf_graph.jsonl").exists():
@@ -263,6 +263,12 @@ def consume(directory: Path, max_gap: float, bundle: Path | None) -> dict[str, A
                     and all(len(snapshot) == 1 for snapshot in observations)
                     else "publisher_identity_unresolved"
                 )
+            if status == "one_endpoint_in_observed_snapshots" and not all(
+                ep.get("gid") or ep.get("endpoint_gid")
+                for snapshot in observations
+                for ep in snapshot
+            ):
+                status = "one_node_name_in_observed_snapshots"
             publisher_evidence[f"{parent} -> {child} on {topic}"] = status
     arcs.sort()
     quantiles = (
@@ -296,8 +302,25 @@ def consume(directory: Path, max_gap: float, bundle: Path | None) -> dict[str, A
             "dogzilla_capture_interfaces/msg/Feedback",
         )
     }
+    scan_count = inspection["topics"].get("/scan", {}).get("count", 0)
+    mapping = mapping_result(bundle, receipt["round_id"])
     return {
-        "ok": True,
+        "analysis_completed": True,
+        "field_acceptance": "not_evaluated",
+        "completeness": {
+            "all_listed_topics_have_messages": not inspection["missing_topics"],
+            "all_scan_time_transforms_unambiguous": (
+                scan_count > 0
+                and tf_counts["available"] == scan_count
+                and not c_counts["ambiguous_tf_graph"]
+            ),
+            "all_scan_headers_have_health": scan_count > 0
+            and c_counts["matching_health_header"] == scan_count,
+            "full_circle_known_frames": c_counts["full_circle_known"],
+            "forward_known_frames": c_counts["forward_known"],
+            "mapping_result_attached": bundle is not None,
+            "per_message_tf_publisher_proven": False,
+        },
         "data_counts_by_type": source_counts,
         "round_id": receipt["round_id"],
         "manifest_sha256": receipt["manifest_sha256"],
@@ -328,5 +351,5 @@ def consume(directory: Path, max_gap: float, bundle: Path | None) -> dict[str, A
             "forward_invalid_rays": dict(forward_rays),
             **c_counts,
         },
-        "mapping": mapping_result(bundle, receipt["round_id"]),
+        "mapping": mapping,
     }
