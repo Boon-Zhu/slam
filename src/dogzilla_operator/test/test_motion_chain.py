@@ -30,8 +30,10 @@ def chain(tmp_path):
         rig.boot()
         yield rig
     finally:
-        rig.close()
-        rclpy.shutdown()
+        try:
+            rig.close()
+        finally:
+            rclpy.try_shutdown()
 
 
 def test_operator_sees_protected_candidate_and_matching_device_writes(chain):
@@ -294,6 +296,7 @@ def test_installed_cli_handoff_and_timed_move(chain, tmp_path):
                 str(tmp_path / "cli-session"),
                 *args,
             ],
+            check=False,
             capture_output=True,
             text=True,
             timeout=5,
@@ -328,9 +331,11 @@ def test_installed_cli_handoff_and_timed_move(chain, tmp_path):
 def test_operator_rejects_reused_and_late_source_challenges(chain):
     chain.input()
     ticket = chain.client.call("challenge")
-    request = dict(
-        challenge=ticket["challenge"], translation="forward_low", remaining_ms=1000
-    )
+    request = {
+        "challenge": ticket["challenge"],
+        "translation": "forward_low",
+        "remaining_ms": 1000,
+    }
     op = chain.client.call("input", **request)["operation_id"]
     assert chain.client.call("input", **request)["reason"] == "FRESH_CHALLENGE_REQUIRED"
     chain.wait_status(lambda s: s["command"].get("operation_id") == op)

@@ -16,8 +16,12 @@ def create_server(session: OperatorSession, port: int) -> ThreadingHTTPServer:
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
+            try:
+                self.end_headers()
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                # Browsers cancel in-flight status requests on tab close.
+                self.close_connection = True
 
         def _local(self) -> bool:
             port = (

@@ -39,35 +39,35 @@ def until(check, timeout=6):
 
 
 # Synthetic margins for loopback DDS and test scheduling.
-PROTECTION = dict(
-    challenge_period_ms=40,
-    challenge_window_ms=650,
-    peer_timeout_ms=1000,
-    type_change_pause_ms=50,
-    recovery_settle_ms=50,
-    radar_permission_ms=2000,
-    tread_max_duration_ms=600,
-    scan_max_age_ms=900,
-    radar_recovery_ms=40,
-    clock_margin_ms=1,
-    rear_stop_m=0.25,
-    rear_resume_m=0.35,
-    turn_stop_m=0.5,
-    turn_resume_m=0.6,
-    translation_stop_m=0.65,
-    tread_envelope_m=0.15,
-    tread_drift_m=0.08,
-    max_ray_gap_rad=0.03,
-)
-DEVICE = dict(
-    backend="mock",
-    challenge_period_ms=80,
-    challenge_window_ms=650,
-    peer_timeout_ms=900,
-    clock_margin_ms=1,
-    max_segment_ms=10000,
-    ready_profiles="forward_low,tread_low",
-)
+PROTECTION = {
+    "challenge_period_ms": 40,
+    "challenge_window_ms": 650,
+    "peer_timeout_ms": 1000,
+    "type_change_pause_ms": 50,
+    "recovery_settle_ms": 50,
+    "radar_permission_ms": 2000,
+    "tread_max_duration_ms": 600,
+    "scan_max_age_ms": 900,
+    "radar_recovery_ms": 40,
+    "clock_margin_ms": 1,
+    "rear_stop_m": 0.25,
+    "rear_resume_m": 0.35,
+    "turn_stop_m": 0.5,
+    "turn_resume_m": 0.6,
+    "translation_stop_m": 0.65,
+    "tread_envelope_m": 0.15,
+    "tread_drift_m": 0.08,
+    "max_ray_gap_rad": 0.03,
+}
+DEVICE = {
+    "backend": "mock",
+    "challenge_period_ms": 80,
+    "challenge_window_ms": 650,
+    "peer_timeout_ms": 900,
+    "clock_margin_ms": 1,
+    "max_segment_ms": 10000,
+    "ready_profiles": "forward_low,tread_low",
+}
 
 
 class Chain:
