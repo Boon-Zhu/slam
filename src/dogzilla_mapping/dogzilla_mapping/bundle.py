@@ -60,7 +60,9 @@ def check_grid(directory: Path, resolution: float) -> list[int]:
 def read_native(native: Path) -> dict[str, int]:
     package = "dogzilla_mapping"
     reader = Path(get_package_prefix(package)) / "lib" / package / "read_map"
-    readback = subprocess.run([reader, native], check=True, capture_output=True, text=True)
+    readback = subprocess.run(
+        [reader, native], check=True, capture_output=True, text=True
+    )
     # Upstream progress information precedes the reader's structured result.
     return json.loads(readback.stdout.strip().splitlines()[-1])
 

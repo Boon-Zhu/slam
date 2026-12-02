@@ -135,9 +135,13 @@ class RoundWorker:
             self.frozen = True
         # Preserve a damaged or partial file for diagnosis and serialize a new
         # generation from the same in-memory graph if a previous copy is lost.
-        if self.native and self.native_hash and self.native.is_file():
-            if digest(self.native) == self.native_hash:
-                return self.native
+        if (
+            self.native
+            and self.native_hash
+            and self.native.is_file()
+            and digest(self.native) == self.native_hash
+        ):
+            return self.native
         name = self._trigger(self.write)
         if not name or Path(name).name != name or not name.endswith(".pbstream"):
             raise OutcomeUnknown("invalid snapshot reference from worker")
