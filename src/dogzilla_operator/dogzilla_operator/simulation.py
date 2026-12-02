@@ -52,7 +52,7 @@ class SimulatedProtection:
             "stop_through_sequence": self.sequence,
         }
         command = dict(common, target={"kind": 5}, sequence=self.sequence)
-        receipt = dict(
+        receipt: Record = dict(
             common,
             event_id=new_id(),
             command_sequence=self.sequence,
