@@ -5,7 +5,9 @@ from dogzilla_operator.simulation import SimulatedProtection
 def test_any_connection_can_see_owner_and_request_stop_only_owner_moves():
     now = [1000000000]
     link = SimulatedProtection()
-    session = OperatorSession(link, lambda: now[0], 500, 500, 1)
+    session = OperatorSession(
+        link, lambda: now[0], 500, 500, 1, cli_max_duration_ms=1000
+    )
     gui = session.call("connect", "", {"interface": "browser"})["token"]
     cli = session.call("connect", "", {"interface": "cli"})["token"]
     assert session.call("claim", gui, {})["ok"]
@@ -19,7 +21,9 @@ def test_any_connection_can_see_owner_and_request_stop_only_owner_moves():
 
 
 def test_handoff_requires_this_stop_four_writes_and_subsequent_observation():
-    session = OperatorSession(SimulatedProtection(), lambda: 1, 500, 500, 1)
+    session = OperatorSession(
+        SimulatedProtection(), lambda: 1, 500, 500, 1, cli_max_duration_ms=1000
+    )
     a, b = [
         session.call("connect", "", {"interface": "cli"})["token"] for _ in range(2)
     ]
@@ -64,7 +68,9 @@ def sample(session, token, translation="", rotation="", duration_ms=None):
 
 def test_timed_cli_source_cannot_extend_original_deadline_or_replay_old_keys():
     clock = [10**9]
-    session = OperatorSession(SimulatedProtection(), lambda: clock[0], 500, 500, 1)
+    session = OperatorSession(
+        SimulatedProtection(), lambda: clock[0], 500, 500, 1, cli_max_duration_ms=1000
+    )
     cli = session.call("connect", "", {"interface": "cli"})["token"]
     session.call("claim", cli, {})
     assert not sample(session, cli, "forward_low", duration_ms=100)["ok"]
@@ -108,7 +114,9 @@ def test_timed_cli_source_cannot_extend_original_deadline_or_replay_old_keys():
 
 def test_browser_blur_drop_and_reconnect_cannot_replay_held_keys():
     now = [10**9]
-    session = OperatorSession(SimulatedProtection(), lambda: now[0], 300, 300, 1)
+    session = OperatorSession(
+        SimulatedProtection(), lambda: now[0], 300, 300, 1, cli_max_duration_ms=1000
+    )
     gui = session.call("connect", "", {"interface": "browser"})["token"]
     session.call("claim", gui, {})
     sample(session, gui)
@@ -132,7 +140,7 @@ def test_browser_blur_drop_and_reconnect_cannot_replay_held_keys():
 
 def test_handoff_rejects_partial_or_mismatched_wire_evidence():
     link = SimulatedProtection()
-    session = OperatorSession(link, lambda: 1, 500, 500, 1)
+    session = OperatorSession(link, lambda: 1, 500, 500, 1, cli_max_duration_ms=1000)
     a, b = [
         session.call("connect", "", {"interface": "cli"})["token"] for _ in range(2)
     ]
@@ -150,7 +158,7 @@ def test_handoff_rejects_partial_or_mismatched_wire_evidence():
 
 def test_receiver_restart_requires_explicit_binding_and_new_neutral():
     link = SimulatedProtection()
-    session = OperatorSession(link, lambda: 1000, 500, 500, 1)
+    session = OperatorSession(link, lambda: 1000, 500, 500, 1, cli_max_duration_ms=1000)
     owner = session.call("connect", "", {"interface": "cli"})["token"]
     old = session.call("claim", owner, {})["session"]
     link.state.device_epoch = "60660cf2-4d0d-49af-a195-ca61098ae168"

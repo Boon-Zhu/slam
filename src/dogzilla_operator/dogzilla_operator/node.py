@@ -1,4 +1,6 @@
 import argparse
+import logging
+import shutil
 import signal
 import sys
 from collections.abc import Callable
@@ -6,6 +8,8 @@ from threading import Event, Thread
 from time import monotonic_ns
 from typing import Any
 
+from .observation import ObservationFeed
+from .rtmp import RtmpReceiver
 from .server import create_server
 from .session import OperatorSession
 from .simulation import SimulatedProtection
@@ -39,7 +43,14 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--timing-margin-ms", type=int)
     parser.add_argument("--status-timeout-ms", type=int)
     parser.add_argument("--service-retry-ms", type=int)
+    parser.add_argument("--cli-max-duration-ms", type=int)
+    parser.add_argument("--rtmp-listen", help="本机接收俯视相机发布的 RTMP URL")
+    parser.add_argument(
+        "--capture-delay-ms", type=int, help="已验证的拍摄到 D 解码接收的最坏延迟上界"
+    )
+    parser.add_argument("--image-max-age-ms", type=int, help="现场确定的画面最长有效期")
     args, ros_args = parser.parse_known_args(argv)
+    logging.basicConfig(level=logging.INFO)
     timing = [
         args.input_window_ms,
         args.source_timeout_ms,
@@ -59,13 +70,42 @@ def main(argv: list[str] | None = None) -> None:
             "supply positive input-window, source-timeout, timing-margin, status-timeout and service-retry (ms)"
         )
     window, source, margin, status, retry = timing
+    cli_max = args.cli_max_duration_ms
+    if cli_max is None:
+        cli_max = 1000 if args.simulate else 0
     if margin >= min(window, source):
         parser.error("timing margin exhausts input lifetime")
     ros: Any = None
     node: Any = None
+    images = None
+    receiver = None
+    if any(
+        value is not None
+        for value in (args.rtmp_listen, args.capture_delay_ms, args.image_max_age_ms)
+    ):
+        try:
+            if (
+                not args.rtmp_listen
+                or args.capture_delay_ms is None
+                or args.image_max_age_ms is None
+            ):
+                raise ValueError(
+                    "supply --rtmp-listen, --capture-delay-ms and --image-max-age-ms"
+                )
+            if shutil.which("ffmpeg") is None:
+                raise ValueError("FFmpeg absent on receiving workstation")
+            images = ObservationFeed(
+                monotonic_ns, args.capture_delay_ms, args.image_max_age_ms
+            )
+            receiver = RtmpReceiver(args.rtmp_listen, images)
+        except ValueError as exc:
+            images = None
+            logging.getLogger(__name__).warning("RTMP observation disabled: %s", exc)
     if args.simulate:
         link = SimulatedProtection()
-        session = OperatorSession(link, monotonic_ns, window, source, margin)
+        session = OperatorSession(
+            link, monotonic_ns, window, source, margin, cli_max, images
+        )
     else:
         import rclpy
         from rclpy.signals import SignalHandlerOptions
@@ -77,7 +117,9 @@ def main(argv: list[str] | None = None) -> None:
         ros.init(args=ros_args, signal_handler_options=SignalHandlerOptions.NO)
         node = ros.create_node("operator_session")
         protected = RosProtection(node, status, retry)
-        session = OperatorSession(protected, monotonic_ns, window, source, margin)
+        session = OperatorSession(
+            protected, monotonic_ns, window, source, margin, cli_max, images
+        )
         protected.attach(session)
         install_timers(
             node, session.tick, protected.service_tick, window, source, retry
@@ -85,6 +127,8 @@ def main(argv: list[str] | None = None) -> None:
     http = create_server(session, args.port)
     http_thread = Thread(target=http.serve_forever, daemon=True)
     http_thread.start()
+    if receiver is not None:
+        receiver.start()
     print(
         f"D {'SIMULATED' if args.simulate else 'ROS'} http://127.0.0.1:{http.server_port}",
         flush=True,
@@ -120,6 +164,8 @@ def main(argv: list[str] | None = None) -> None:
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
+        if receiver is not None:
+            receiver.close()
         http.shutdown()
         http.server_close()
         http_thread.join()
