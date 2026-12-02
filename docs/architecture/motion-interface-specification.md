@@ -124,6 +124,10 @@ STOP_OPERATION 可来自任一已连接入口，由 D 验证 requester_id，指�
 | C、A（各自配置） | `challenge_period_ms`、`challenge_window_ms`、`peer_timeout_ms`，integer 毫秒 | 各跳分别配置。窗口须能容纳一次往返，接收端另行监视距最近一次有效输入的时间。两者先到者终止授权。周期和窗口的比值应在 I2 包含调度抖动时验证。 |
 | C | `type_change_pause_ms`、`radar_permission_ms`、`tread_max_duration_ms`，integer 毫秒 | 分别对应换类等待、雷达同类故障授权、连续踏步。许可到期与 watchdog 独立。踏步取 C 配置与 A 当前能力上限的较短者。 |
 | C | `rear_stop_m`、`rear_resume_m`、`turn_stop_m`、`turn_resume_m`，double 米 | 距离从雷达测量基点至有效障碍，阈值含相应扫掠与停车余量。距离 ≤ stop 触发，恢复须在相应区域有效净空 ≥ resume，且 resume > stop。未知角域不能通过这项检查。后方提示另须用户确认。 |
+| C | `scan_max_age_ms`、`radar_recovery_ms`、`recovery_settle_ms`、`clock_margin_ms`，integer 毫秒 | 扫描时间戳与 TF 对齐，健康报告匹配同一帧。稳定恢复需多帧覆盖恢复时间。未知原运动类型时，从匹配的全轴写入开始按 I1 核实的停稳条件计时。每跳期限扣除时钟误差预算。 |
+| C | `translation_stop_m`、`tread_envelope_m`、`tread_drift_m`，double 米，`max_ray_gap_rad`，double 弧度 | 平移检查机身坐标中请求方向的前半周。踏步检查全周至雷达测量基点的距离，须大于机身与停车余量包络加实测最大踏步漂移。扫描间隔及首尾角域间隙须在已验证的覆盖上限内。 |
+
+C 的独立入口为 `ros2 run dogzilla_motion_protection motion_protection --ros-args --params-file <现场参数文件>`。参数默认值为零，缺有效配置时状态为 `CONFIGURATION_REQUIRED`。节点采用扫描时刻的 `base_link` 水平雷达外参。隔离测试中的距离、停稳时间、净空和漂移参数只用于重现模拟场景。
 
 **一次前进到后方过近。** 示例中的 O、S、K、E 分别表示有效 UUID，101–103 仅为协议序号示意。
 
