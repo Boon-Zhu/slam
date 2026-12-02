@@ -9,7 +9,9 @@ from dogzilla_operator.simulation import SimulatedProtection
 
 
 def test_browser_and_cli_use_same_running_session():
-    session = OperatorSession(SimulatedProtection(), monotonic_ns, 500, 500, 1)
+    session = OperatorSession(
+        SimulatedProtection(), monotonic_ns, 500, 500, 1, cli_max_duration_ms=1000
+    )
     server = create_server(session, 0)
     worker = Thread(target=server.serve_forever)
     worker.start()
@@ -29,7 +31,9 @@ def test_browser_and_cli_use_same_running_session():
 
 
 def test_cli_timed_move_leaves_status_and_matched_stop():
-    session = OperatorSession(SimulatedProtection(), monotonic_ns, 200, 200, 1)
+    session = OperatorSession(
+        SimulatedProtection(), monotonic_ns, 200, 200, 1, cli_max_duration_ms=1000
+    )
     server = create_server(session, 0)
     worker = Thread(target=server.serve_forever)
     worker.start()

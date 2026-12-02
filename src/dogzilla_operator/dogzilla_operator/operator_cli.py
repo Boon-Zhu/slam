@@ -2,6 +2,7 @@ import argparse
 import json
 import os
 import sys
+from base64 import b64decode
 from pathlib import Path
 from time import monotonic, sleep
 from urllib.request import Request, urlopen
@@ -14,8 +15,12 @@ class OperatorClient:
         self.base_url = base_url.rstrip("/")
         self.token = token
 
-    def connect(self, interface: str = "cli") -> Record:
-        result = self.call("connect", interface=interface)
+    def connect(
+        self, interface: str = "cli", observation_mode: str = "direct"
+    ) -> Record:
+        result = self.call(
+            "connect", interface=interface, observation_mode=observation_mode
+        )
         self.token = result["token"]
         return result
 
@@ -31,7 +36,13 @@ class OperatorClient:
         with urlopen(request, timeout=2) as response:
             return json.load(response)
 
-    def timed_move(self, translation: str, rotation: str, duration_ms: int) -> Record:
+    def timed_move(
+        self,
+        translation: str,
+        rotation: str,
+        duration_ms: int,
+        observation_id: str | None = None,
+    ) -> Record:
         if duration_ms <= 0 or not (translation or rotation):
             return {"ok": False, "reason": "POSITIVE_DURATION_AND_TARGET_REQUIRED"}
 
@@ -45,6 +56,7 @@ class OperatorClient:
                 translation=translation,
                 rotation=rotation,
                 duration_ms=duration_ms,
+                observation_id=observation_id,
                 remaining_ms=remaining_ms,
             )
 
@@ -78,7 +90,11 @@ def main(argv: list[str] | None = None) -> int:
         "--session", type=Path, required=True, help="此操作入口专用的连接令牌文件"
     )
     sub = parser.add_subparsers(dest="action", required=True)
-    for action in ("connect", "claim", "status", "stop", "disconnect"):
+    sub.add_parser("connect").add_argument(
+        "--observation-mode", choices=("direct", "image"), default="direct"
+    )
+    sub.add_parser("observe").add_argument("--output", type=Path, required=True)
+    for action in ("claim", "status", "stop", "disconnect"):
         sub.add_parser(action)
     sub.add_parser("settled").add_argument("command_id")
     sub.add_parser("ack_rear").add_argument("alert_id")
@@ -89,6 +105,7 @@ def main(argv: list[str] | None = None) -> int:
     move.add_argument("--translation", default="")
     move.add_argument("--rotation", default="")
     move.add_argument("--duration-ms", type=int, required=True)
+    move.add_argument("--observation-id")
     args = parser.parse_args(argv)
     try:
         if args.action == "connect":
@@ -96,7 +113,7 @@ def main(argv: list[str] | None = None) -> int:
             fd = os.open(args.session, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             try:
                 client = OperatorClient(args.url)
-                result = client.connect()
+                result = client.connect(observation_mode=args.observation_mode)
                 with os.fdopen(fd, "w") as stream:
                     stream.write(result.pop("token"))
             except BaseException:
@@ -106,8 +123,32 @@ def main(argv: list[str] | None = None) -> int:
             client = OperatorClient(args.url, args.session.read_text().strip())
             if args.action == "move":
                 result = client.timed_move(
-                    args.translation, args.rotation, args.duration_ms
+                    args.translation,
+                    args.rotation,
+                    args.duration_ms,
+                    args.observation_id,
                 )
+            elif args.action == "observe":
+                result = client.call("observe")
+                if result["ok"]:
+                    jpeg = b64decode(result.pop("jpeg_base64"), validate=True)
+                    with args.output.open("xb") as output:
+                        output.write(jpeg)
+                    result["file"] = str(args.output.resolve())
+            elif args.action == "confirm_radar":
+                state = client.call("status")
+                context = {
+                    "session_id": state.get("session", {}).get("session_id"),
+                    "alert_id": args.alert_id,
+                }
+                result = client.call("radar_review", **context)
+                if result["ok"]:
+                    result = client.call(
+                        "confirm_radar",
+                        **context,
+                        review_id=result["review_id"],
+                        human_authorization_id=args.human_authorization_id,
+                    )
             else:
                 payload = {
                     key: value
