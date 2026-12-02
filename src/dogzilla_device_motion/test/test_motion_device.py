@@ -1,0 +1,574 @@
+import time
+import uuid
+
+import pytest
+import rclpy
+from rclpy.executors import SingleThreadedExecutor
+from rclpy.node import Node
+from rclpy.parameter import Parameter
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from unique_identifier_msgs.msg import UUID
+
+from dogzilla_interfaces.msg import (
+    MotionCapabilities,
+    MotionChallenge,
+    MotionCommand,
+    MotionReceipt,
+    MotionSession,
+    MotionTarget,
+)
+from dogzilla_interfaces.srv import BindMotionSession
+
+
+def new_id():
+    return UUID(uuid=list(uuid.uuid4().bytes))
+
+
+class Peer:
+    def __init__(self, node, executor):
+        self.node = node
+        self.executor = executor
+        self.caps = []
+        self.challenges = []
+        self.receipts = []
+        latest = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+        node.create_subscription(
+            MotionCapabilities,
+            "capabilities",
+            self.caps.append,
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
+        )
+        node.create_subscription(
+            MotionChallenge, "command_challenge", self.challenges.append, latest
+        )
+        node.create_subscription(MotionReceipt, "receipt", self.receipts.append, 32)
+        self.bind = node.create_client(BindMotionSession, "bind_device")
+        self.move = node.create_publisher(MotionCommand, "command", latest)
+        self.stop = node.create_publisher(MotionCommand, "stop", 10)
+
+    def wait(self, cond):
+        limit = time.monotonic() + 4
+        while time.monotonic() < limit:
+            if result := cond():
+                return result
+            self.executor.spin_once(timeout_sec=0.01)
+        pytest.fail("timeout waiting for protocol event")
+
+    def acquire(self):
+        caps = self.wait(lambda: self.caps and self.caps[-1])
+        self.session = MotionSession(
+            version=1,
+            session_id=new_id(),
+            operator_epoch=new_id(),
+            protection_epoch=new_id(),
+            device_epoch=caps.device_epoch,
+            owner_id=new_id(),
+        )
+        req = BindMotionSession.Request(
+            session=self.session,
+            request_id=new_id(),
+            expected_bind_token=caps.bind_token,
+        )
+        assert self.bind.wait_for_service(timeout_sec=3)
+        for _ in range(2):
+            op = self.bind.call_async(req)
+            self.wait(op.done)
+            assert op.result().accepted
+        return caps
+
+
+@pytest.fixture
+def peer(request):
+    from dogzilla_device_motion.node import MotionDevice
+
+    rclpy.init()
+    from dogzilla_device_motion.backend import open_writer
+
+    fixture_value = getattr(request, "param", {})
+    overrides = fixture_value if isinstance(fixture_value, dict) else {}
+    factory = open_writer if isinstance(fixture_value, dict) else fixture_value
+    namespace = "/motion_test_" + uuid.uuid4().hex
+    node = MotionDevice(
+        writer_factory=factory,
+        namespace=namespace,
+        parameter_overrides=[
+            Parameter(k, value=v)
+            for k, v in {
+                "backend": "mock",
+                "challenge_period_ms": 20,
+                "challenge_window_ms": 500,
+                "peer_timeout_ms": 700,
+                "clock_margin_ms": 2,
+                "max_segment_ms": 900,
+                "ready_profiles": "forward_low,forward_left_low,tread_low",
+                **overrides,
+            }.items()
+        ],
+    )
+    probe = Node("synthetic_protection", namespace=namespace)
+    executor = SingleThreadedExecutor()
+    executor.add_node(node)
+    executor.add_node(probe)
+    try:
+        yield Peer(probe, executor)
+    finally:
+        node.destroy_node()
+        probe.destroy_node()
+        executor.shutdown()
+        rclpy.shutdown()
+
+
+def test_capabilities_and_idempotent_binding(peer):
+    caps = peer.acquire()
+    assert caps.exclusive_control and caps.recovery_required and caps.version == 1
+    assert {p.target.profile for p in caps.profiles if p.availability == p.READY} == {
+        "forward_low",
+        "forward_left_low",
+        "tread_low",
+    }
+    challenge = peer.wait(lambda: peer.challenges and peer.challenges[-1])
+    assert challenge.session == peer.session and challenge.purpose == challenge.COMMAND
+    assert challenge.window_ns == 500_000_000 and any(challenge.token.uuid)
+    peer.wait(lambda: peer.caps[-1].bind_token != caps.bind_token)
+
+
+def stop_all(peer, seq, **fields):
+    return MotionCommand(
+        session=peer.session,
+        sequence=seq,
+        stop_through_sequence=seq,
+        command_id=new_id(),
+        target=MotionTarget(kind=MotionTarget.STOP_ALL),
+        **fields,
+    )
+
+
+def await_stage(peer, cmd, stage):
+    return peer.wait(
+        lambda: next(
+            (
+                r
+                for r in reversed(peer.receipts)
+                if r.command_id == cmd.command_id and r.stage == stage
+            ),
+            None,
+        )
+    )
+
+
+def move_command(peer, seq, name="forward_low", **fields):
+    token = peer.wait(
+        lambda: next(
+            (c.token for c in reversed(peer.challenges) if c.session == peer.session),
+            None,
+        )
+    )
+    cmd = MotionCommand(
+        session=peer.session,
+        sequence=seq,
+        command_id=new_id(),
+        operation_id=fields.pop("operation_id", new_id()),
+        segment_id=fields.pop("segment_id", new_id()),
+        capability_revision=peer.caps[-1].revision,
+        target=MotionTarget(
+            kind=MotionTarget.TRANSLATE, representation=MotionTarget.NAMED, profile=name
+        ),
+        **fields,
+    )
+    cmd.lease.token = token
+    cmd.lease.remaining_ns = 450_000_000
+    return cmd
+
+
+def test_stop_barrier_execution_and_refresh(peer):
+    peer.acquire()
+    cmd = stop_all(peer, 1)
+    peer.stop.publish(cmd)
+    stopped = await_stage(peer, cmd, MotionReceipt.WRITTEN)
+    assert [w.axis for w in stopped.writes] == [1, 2, 4, 8]
+    assert all(
+        w.expected_bytes == w.written_bytes == 9 and w.outcome == w.COMPLETE
+        for w in stopped.writes
+    )
+    assert (
+        stopped.stop_scope == MotionTarget.STOP_ALL
+        and stopped.stop_through_sequence == 1
+    )
+    peer.wait(lambda: not peer.caps[-1].recovery_required)
+    move = move_command(peer, 2, "forward_left_low")
+    peer.move.publish(move)
+    done = await_stage(peer, move, MotionReceipt.WRITTEN)
+    assert [w.axis for w in done.writes] == [1, 2]
+    assert [r.stage for r in peer.receipts if r.command_id == move.command_id] == [
+        1,
+        2,
+        3,
+        4,
+    ]
+    peer.wait(lambda: peer.challenges[-1].token != move.lease.token)
+    refresh = move_command(
+        peer,
+        3,
+        "forward_left_low",
+        operation_id=move.operation_id,
+        segment_id=move.segment_id,
+    )
+    peer.move.publish(refresh)
+    accepted = await_stage(peer, refresh, MotionReceipt.ACCEPTED)
+    assert not accepted.writes
+    end = stop_all(
+        peer,
+        4,
+        operation_id=move.operation_id,
+        stopped_segment_id=move.segment_id,
+        stopped_command_id=refresh.command_id,
+        stopped_kind=MotionTarget.TRANSLATE,
+    )
+    peer.stop.publish(end)
+    result = await_stage(peer, end, MotionReceipt.WRITTEN)
+    assert result.stopped_command_id == refresh.command_id
+    peer.stop.publish(end)
+    peer.wait(lambda: sum(r.event_id == result.event_id for r in peer.receipts) == 2)
+
+
+@pytest.mark.parametrize("peer", [{"peer_timeout_ms": 80}], indirect=True)
+def test_watchdog_retires_session_before_recovery(peer):
+    caps = peer.acquire()
+    initial = stop_all(peer, 1)
+    peer.stop.publish(initial)
+    await_stage(peer, initial, MotionReceipt.WRITTEN)
+    move = move_command(peer, 2)
+    peer.move.publish(move)
+    await_stage(peer, move, MotionReceipt.WRITTEN)
+    local = peer.wait(
+        lambda: next(
+            (r for r in peer.receipts if r.device_initiated and r.stage == r.WRITTEN),
+            None,
+        )
+    )
+    sent = await_stage(peer, move, MotionReceipt.WRITTEN)
+    assert 0 < local.end_ns - sent.begin_ns < move.lease.remaining_ns
+    assert local.command_sequence == 0 and local.command_id != move.command_id
+    assert (
+        local.stopped_segment_id == move.segment_id
+        and local.stopped_command_id == move.command_id
+    )
+    assert local.stop_through_sequence == 2 and [w.axis for w in local.writes] == [
+        1,
+        2,
+        4,
+        8,
+    ]
+    peer.wait(
+        lambda: (
+            peer.caps[-1].recovery_required
+            and peer.caps[-1].bind_token != caps.bind_token
+        )
+    )
+    old_session = peer.session
+    req = BindMotionSession.Request(
+        session=old_session,
+        request_id=new_id(),
+        expected_bind_token=peer.caps[-1].bind_token,
+    )
+    retry = peer.bind.call_async(req)
+    peer.wait(retry.done)
+    assert not retry.result().accepted
+    peer.acquire()
+    peer.move.publish(move)
+    assert await_stage(peer, move, MotionReceipt.REJECTED).reason == "SESSION_MISMATCH"
+    locked = move_command(peer, 1)
+    peer.move.publish(locked)
+    assert (
+        await_stage(peer, locked, MotionReceipt.REJECTED).reason == "RECOVERY_REQUIRED"
+    )
+    recovered = stop_all(peer, 2)
+    peer.stop.publish(recovered)
+    assert await_stage(peer, recovered, MotionReceipt.WRITTEN).session != old_session
+
+
+class SyntheticPort:
+    def __init__(self, outcome):
+        self.outcome = outcome
+        self.nonzero = []
+
+    def close(self):
+        pass
+
+    def write(self, frame):
+        if frame[5] and frame[4] == 0x30:
+            self.nonzero.append(frame)
+            if self.outcome == "unknown":
+                return None
+            if self.outcome == "failed":
+                raise OSError("synthetic")
+            return 3
+        return len(frame)
+
+
+class SyntheticVendor:
+    def __init__(self, port):
+        self.ser = port
+
+    def _send(self, register, value):
+        self.ser.write(bytes([85, 0, 9, 1, register, value, 0, 0, 170]))
+
+    def move_x(self, value):
+        self._send(0x30, value)
+
+    def move_y(self, value):
+        self._send(0x31, value)
+
+    def mark_time(self, value):
+        self._send(0x3C, value)
+
+    def turn(self, value):
+        self._send(0x32, value)
+
+
+def with_uart(outcome):
+    from dogzilla_device_capture.vendor_adapter import VendorAdapter
+    from dogzilla_device_motion.backend import VendorWriter
+
+    return lambda backend: VendorWriter(
+        VendorAdapter(SyntheticVendor(SyntheticPort(outcome)))
+    )
+
+
+@pytest.mark.parametrize(
+    ("peer", "outcome", "count", "stage"),
+    [
+        (with_uart("short"), 2, 3, MotionReceipt.FAILED),
+        (with_uart("unknown"), 4, -1, MotionReceipt.UNKNOWN),
+        (with_uart("failed"), 3, -1, MotionReceipt.FAILED),
+    ],
+    indirect=["peer"],
+)
+def test_failed_axis_blocks_next_nonzero_and_requires_new_stop(
+    peer, outcome, count, stage
+):
+    peer.acquire()
+    barrier = stop_all(peer, 1)
+    peer.stop.publish(barrier)
+    await_stage(peer, barrier, MotionReceipt.WRITTEN)
+    move = move_command(peer, 2, "forward_left_low")
+    peer.move.publish(move)
+    failed = await_stage(peer, move, stage)
+    assert [
+        (w.axis, w.outcome, w.expected_bytes, w.written_bytes) for w in failed.writes
+    ] == [(1, outcome, 9, count), (2, 0, 9, -1)]
+    emergency = peer.wait(
+        lambda: next(
+            (r for r in peer.receipts if r.device_initiated and r.stage == r.WRITTEN),
+            None,
+        )
+    )
+    assert (
+        emergency.command_id != move.command_id
+        and emergency.stopped_command_id == move.command_id
+    )
+    assert [w.axis for w in emergency.writes] == [1, 2, 4, 8]
+    peer.move.publish(move)
+    assert await_stage(peer, move, MotionReceipt.REJECTED).reason == "SESSION_MISMATCH"
+
+
+def test_expired_lease_locks_binding_and_late_stop_cannot_retire_new_operation(peer):
+    peer.acquire()
+    barrier = stop_all(peer, 1)
+    peer.stop.publish(barrier)
+    await_stage(peer, barrier, MotionReceipt.WRITTEN)
+    first = move_command(peer, 2)
+    peer.move.publish(first)
+    await_stage(peer, first, MotionReceipt.WRITTEN)
+    released = stop_all(
+        peer,
+        3,
+        reason="RELEASED",
+        operation_id=first.operation_id,
+        stopped_segment_id=first.segment_id,
+        stopped_command_id=first.command_id,
+        stopped_kind=first.target.kind,
+    )
+    peer.stop.publish(released)
+    await_stage(peer, released, MotionReceipt.WRITTEN)
+    late = move_command(
+        peer, 4, segment_id=first.segment_id, operation_id=first.operation_id
+    )
+    peer.move.publish(late)
+    assert await_stage(peer, late, MotionReceipt.REJECTED).reason == "STALE_OPERATION"
+    peer.wait(lambda: peer.challenges[-1].token != first.lease.token)
+    current = move_command(peer, 5)
+    peer.move.publish(current)
+    await_stage(peer, current, MotionReceipt.WRITTEN)
+    obsolete = stop_all(
+        peer, 6, operation_id=first.operation_id, stopped_segment_id=first.segment_id
+    )
+    peer.stop.publish(obsolete)
+    assert (
+        await_stage(peer, obsolete, MotionReceipt.REJECTED).reason == "STALE_OPERATION"
+    )
+    peer.wait(lambda: peer.challenges[-1].token != current.lease.token)
+    expired = move_command(
+        peer, 7, operation_id=current.operation_id, segment_id=current.segment_id
+    )
+    expired.lease.remaining_ns = 1
+    peer.move.publish(expired)
+    assert await_stage(peer, expired, MotionReceipt.REJECTED).reason == "EXPIRED"
+    stopped = peer.wait(
+        lambda: next(
+            (r for r in peer.receipts if r.device_initiated and r.stage == r.WRITTEN),
+            None,
+        )
+    )
+    assert (
+        stopped.stopped_command_id == current.command_id and stopped.reason == "EXPIRED"
+    )
+
+
+def test_unmatched_earlier_stop_does_not_unlock_recovery(peer):
+    peer.acquire()
+    before = move_command(peer, 1)
+    peer.move.publish(before)
+    assert (
+        await_stage(peer, before, MotionReceipt.REJECTED).reason == "RECOVERY_REQUIRED"
+    )
+    stop = stop_all(peer, 2)
+    peer.stop.publish(stop)
+    await_stage(peer, stop, MotionReceipt.WRITTEN)
+    replay = move_command(peer, 1)
+    peer.move.publish(replay)
+    assert await_stage(peer, replay, MotionReceipt.REJECTED).reason == "STALE_SEQUENCE"
+
+
+def test_unconfigured_backend_cannot_advertise_ready():
+    from dogzilla_device_motion.node import MotionDevice
+
+    rclpy.init()
+    namespace = "/motion_test_" + uuid.uuid4().hex
+    node = MotionDevice(namespace=namespace)
+    probe = Node("synthetic_read_only", namespace=namespace)
+    executor = SingleThreadedExecutor()
+    executor.add_node(node)
+    executor.add_node(probe)
+    try:
+        peer = Peer(probe, executor)
+        caps = peer.wait(lambda: peer.caps and peer.caps[-1])
+        assert (
+            not caps.exclusive_control
+            and caps.recovery_required
+            and caps.reason == "CAPABILITY_UNVERIFIED"
+        )
+        assert all(p.availability != p.READY for p in caps.profiles)
+    finally:
+        node.destroy_node()
+        probe.destroy_node()
+        executor.shutdown()
+        rclpy.shutdown()
+
+
+def slow_uart(backend):
+    from dogzilla_device_capture.vendor_adapter import VendorAdapter
+    from dogzilla_device_motion.backend import VendorWriter
+
+    class SlowPort(SyntheticPort):
+        def write(self, frame):
+            if frame[5] and frame[4] == 0x30:
+                time.sleep(0.10)
+            return len(frame)
+
+    return VendorWriter(VendorAdapter(SyntheticVendor(SlowPort("ok"))))
+
+
+@pytest.mark.parametrize("peer", [slow_uart], indirect=True)
+def test_duplicate_stop_during_two_axis_move_has_no_new_effect(peer):
+    peer.acquire()
+    initial = stop_all(peer, 1)
+    peer.stop.publish(initial)
+    await_stage(peer, initial, MotionReceipt.WRITTEN)
+    move = move_command(peer, 2, "forward_left_low")
+    peer.move.publish(move)
+    await_stage(peer, move, MotionReceipt.ACCEPTED)
+    peer.stop.publish(initial)
+    assert [w.axis for w in await_stage(peer, move, MotionReceipt.WRITTEN).writes] == [
+        1,
+        2,
+    ]
+
+
+@pytest.mark.parametrize("peer", [slow_uart], indirect=True)
+def test_stop_while_first_axis_is_in_flight_cancels_second_write(peer):
+    peer.acquire()
+    initial = stop_all(peer, 1)
+    peer.stop.publish(initial)
+    await_stage(peer, initial, MotionReceipt.WRITTEN)
+    move = move_command(peer, 2, "forward_left_low")
+    peer.move.publish(move)
+    await_stage(peer, move, MotionReceipt.ACCEPTED)
+    end = stop_all(
+        peer, 3, operation_id=move.operation_id, stopped_segment_id=move.segment_id
+    )
+    peer.stop.publish(end)
+    interrupted = await_stage(peer, move, MotionReceipt.FAILED)
+    assert interrupted.writes[1].outcome == interrupted.writes[1].NOT_ATTEMPTED
+    assert [w.axis for w in await_stage(peer, end, MotionReceipt.WRITTEN).writes] == [
+        1,
+        2,
+        4,
+        8,
+    ]
+
+
+def test_scoped_stop_clears_previous_axes_even_if_last_refresh_was_lost(peer):
+    peer.acquire()
+    boot = stop_all(peer, 1)
+    peer.stop.publish(boot)
+    await_stage(peer, boot, MotionReceipt.WRITTEN)
+    move = move_command(peer, 2, "forward_left_low")
+    peer.move.publish(move)
+    await_stage(peer, move, MotionReceipt.WRITTEN)
+    end = MotionCommand(
+        session=peer.session,
+        command_id=new_id(),
+        sequence=5,
+        stop_through_sequence=5,
+        operation_id=move.operation_id,
+        stopped_command_id=new_id(),
+        stopped_segment_id=move.segment_id,
+        stopped_kind=MotionTarget.TRANSLATE,
+        target=MotionTarget(kind=MotionTarget.STOP_MOVEMENT),
+    )
+    peer.stop.publish(end)
+    result = await_stage(peer, end, MotionReceipt.WRITTEN)
+    assert (
+        result.stop_scope == MotionTarget.STOP_MOVEMENT
+        and result.stopped_command_id == end.stopped_command_id
+    )
+    assert [w.axis for w in result.writes] == [1, 2]
+
+
+@pytest.mark.parametrize("peer", [{"max_segment_ms": 200}], indirect=True)
+def test_refresh_cannot_restart_segment_timer(peer):
+    peer.acquire()
+    boot = stop_all(peer, 1)
+    peer.stop.publish(boot)
+    await_stage(peer, boot, MotionReceipt.WRITTEN)
+    move = move_command(peer, 2)
+    peer.move.publish(move)
+    written = await_stage(peer, move, MotionReceipt.WRITTEN)
+    time.sleep(0.10)
+    peer.wait(lambda: peer.challenges[-1].token != move.lease.token)
+    refresh = move_command(
+        peer, 3, operation_id=move.operation_id, segment_id=move.segment_id
+    )
+    peer.move.publish(refresh)
+    await_stage(peer, refresh, MotionReceipt.ACCEPTED)
+    stopped = peer.wait(
+        lambda: next(
+            (r for r in peer.receipts if r.device_initiated and r.stage == r.WRITTEN),
+            None,
+        )
+    )
+    assert (
+        stopped.stopped_command_id == refresh.command_id
+        and stopped.begin_ns - written.begin_ns < 275_000_000
+    )
