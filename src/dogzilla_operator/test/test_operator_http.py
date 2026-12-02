@@ -1,6 +1,6 @@
 from threading import Thread
 from time import monotonic_ns
-from urllib.request import urlopen
+from urllib.request import ProxyHandler, build_opener
 
 from dogzilla_operator.operator_cli import OperatorClient
 from dogzilla_operator.server import create_server
@@ -17,7 +17,9 @@ def test_browser_and_cli_use_same_running_session():
     worker.start()
     url = f"http://127.0.0.1:{server.server_port}"
     try:
-        assert "控制权".encode() in urlopen(url).read()
+        browser = build_opener(ProxyHandler({}))
+        with browser.open(url) as page:
+            assert "控制权".encode() in page.read()
         gui, cli = OperatorClient(url), OperatorClient(url)
         gui.connect("browser")
         cli.connect()
@@ -30,7 +32,9 @@ def test_browser_and_cli_use_same_running_session():
         server.server_close()
 
 
-def test_cli_timed_move_leaves_status_and_matched_stop():
+def test_cli_timed_move_leaves_status_and_matched_stop(monkeypatch):
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+    monkeypatch.setenv("no_proxy", "")
     session = OperatorSession(
         SimulatedProtection(), monotonic_ns, 200, 200, 1, cli_max_duration_ms=1000
     )

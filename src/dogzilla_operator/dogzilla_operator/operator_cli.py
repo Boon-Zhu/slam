@@ -5,7 +5,8 @@ import sys
 from base64 import b64decode
 from pathlib import Path
 from time import monotonic, sleep
-from urllib.request import Request, urlopen
+from urllib.parse import urlsplit
+from urllib.request import ProxyHandler, Request, build_opener
 
 from .link import NIL, Record
 
@@ -13,6 +14,8 @@ from .link import NIL, Record
 class OperatorClient:
     def __init__(self, base_url: str, token: str | None = None):
         self.base_url = base_url.rstrip("/")
+        local = urlsplit(self.base_url).hostname in {"127.0.0.1", "localhost", "::1"}
+        self.opener = build_opener(ProxyHandler({})) if local else build_opener()
         self.token = token
 
     def connect(
@@ -33,7 +36,7 @@ class OperatorClient:
                 "Authorization": "Bearer " + (self.token or ""),
             },
         )
-        with urlopen(request, timeout=2) as response:
+        with self.opener.open(request, timeout=2) as response:
             return json.load(response)
 
     def timed_move(
