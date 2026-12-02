@@ -120,7 +120,7 @@ class RecordingLedger:
                 and matched > 0
                 and (not source.require_message or self.counts[topic] > 0)
             )
-            if not ready:
+            if source.required and not ready:
                 waiting.append(topic)
             # 快照及事件不是周期源；不能因未出现新事件宣称中断。
             stale = bool(
@@ -233,7 +233,8 @@ def discover_topics(node: Any) -> list[dict[str, object]]:
                 else "reliable",
                 "publishers": [
                     {
-                        "node": p.node_namespace + "/" + p.node_name,
+                        "node": p.node_namespace.rstrip("/") + "/" + p.node_name,
+                        "endpoint_gid": bytes(p.endpoint_gid).hex(),
                         "type": p.topic_type,
                         "durability": str(p.qos_profile.durability),
                         "reliability": str(p.qos_profile.reliability),
@@ -308,12 +309,31 @@ def record(config: dict[str, Any], bag: Path, health: Path) -> int:
                 raw=True,
             )
             ledger.created.add(source.topic)
+        previous_tf_graph: dict[str, list[dict[str, str]]] | None = None
         last_report = 0.0
         while rclpy.ok() and not stopped:
             rclpy.spin_once(node, timeout_sec=0.1)
             if time.monotonic() - last_report < 0.5:
                 continue
             last_report = time.monotonic()
+            if config.get("formal_observer"):
+                tf_graph = {
+                    name: [
+                        {
+                            "node": ep.node_namespace.rstrip("/") + "/" + ep.node_name,
+                            "gid": bytes(ep.endpoint_gid).hex(),
+                        }
+                        for ep in node.get_publishers_info_by_topic(name)
+                    ]
+                    for name in ("/tf", "/tf_static")
+                }
+                if tf_graph != previous_tf_graph:
+                    with (health.parent / "tf_graph.jsonl").open("a") as stream:
+                        stream.write(
+                            json.dumps({"wall_ns": time.time_ns(), "topics": tf_graph})
+                            + "\n"
+                        )
+                    previous_tf_graph = tf_graph
             for topic, subscription in subscriptions.items():
                 ledger.matched[topic] = matched_publishers(subscription)
             report = ledger.snapshot()
@@ -345,9 +365,8 @@ def record(config: dict[str, Any], bag: Path, health: Path) -> int:
 
 def probe(config: dict[str, Any]) -> dict[str, object]:
     import rclpy
-    from rosidl_runtime_py.utilities import get_message
-
     from dogzilla_capture_interfaces.msg import CaptureMetadata, CaptureStatus  # type: ignore[import-untyped]
+    from rosidl_runtime_py.utilities import get_message
 
     from .node import snapshot_qos
 

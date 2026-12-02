@@ -3,12 +3,6 @@ import uuid
 
 import pytest
 import rclpy
-from rclpy.executors import SingleThreadedExecutor
-from rclpy.node import Node
-from rclpy.parameter import Parameter
-from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-from unique_identifier_msgs.msg import UUID
-
 from dogzilla_interfaces.msg import (
     MotionCapabilities,
     MotionChallenge,
@@ -18,6 +12,11 @@ from dogzilla_interfaces.msg import (
     MotionTarget,
 )
 from dogzilla_interfaces.srv import BindMotionSession
+from rclpy.executors import SingleThreadedExecutor
+from rclpy.node import Node
+from rclpy.parameter import Parameter
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from unique_identifier_msgs.msg import UUID
 
 
 def new_id():
@@ -572,3 +571,101 @@ def test_refresh_cannot_restart_segment_timer(peer):
         stopped.stopped_command_id == refresh.command_id
         and stopped.begin_ns - written.begin_ns < 275_000_000
     )
+
+
+@pytest.mark.parametrize(
+    "peer",
+    [
+        {
+            "radar_max_age_ms": 500,
+            "radar_max_invalid_arc_rad": 1.0,
+            "radar_period_ms": 30,
+        }
+    ],
+    indirect=True,
+)
+def test_device_radar_health_follows_scan_and_current_device_epoch(peer):
+    import math
+
+    from dogzilla_interfaces.msg import RadarHealth
+    from sensor_msgs.msg import LaserScan
+
+    reports = []
+    qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+    peer.node.create_subscription(RadarHealth, "radar_health", reports.append, qos)
+    source = peer.node.create_publisher(LaserScan, "/scan", qos)
+    caps = peer.wait(lambda: peer.caps and peer.caps[-1])
+    empty = peer.wait(lambda: next((x for x in reports if x.reason == "NO_SCAN"), None))
+    assert empty.device_epoch == caps.device_epoch and any(empty.fault_id.uuid)
+    scan = LaserScan(
+        angle_min=0.0,
+        angle_max=7 * math.pi / 4,
+        angle_increment=math.pi / 4,
+        range_min=0.1,
+        range_max=5.0,
+        ranges=[1.0] * 8,
+    )
+    scan.header.frame_id = "laser"
+    scan.header.stamp = peer.node.get_clock().now().to_msg()
+    source.publish(scan)
+    healthy = peer.wait(
+        lambda: next((x for x in reports if x.health == x.HEALTHY), None)
+    )
+    assert healthy.scan_header == scan.header and healthy.valid_rays == 8
+    assert not any(healthy.fault_id.uuid) and healthy.sequence > empty.sequence
+    stale = peer.wait(
+        lambda: next((x for x in reports if x.reason == "STALE_SCAN"), None)
+    )
+    assert stale.fault_id != empty.fault_id
+    assert stale.valid_rays == 8 and stale.max_invalid_arc_rad == 0.0
+
+
+def test_radar_driver_pid_exit_reports_distinct_fault(request):
+    import subprocess
+
+    from dogzilla_interfaces.msg import RadarHealth
+
+    child = subprocess.Popen(["sleep", "100"])
+    request.addfinalizer(lambda: child.wait(timeout=3))
+    request.addfinalizer(child.terminate)
+    settings = {
+        "radar_driver_pid": child.pid,
+        "radar_max_age_ms": 500,
+        "radar_max_invalid_arc_rad": 1.0,
+        "radar_period_ms": 25,
+    }
+    from dogzilla_device_motion.node import MotionDevice
+
+    rclpy.init()
+    device = MotionDevice(
+        namespace="/driver_lifecycle",
+        parameter_overrides=[Parameter(k, value=v) for k, v in settings.items()],
+    )
+    monitor = Node("observer", namespace="/driver_lifecycle")
+    executor = SingleThreadedExecutor()
+    executor.add_node(device)
+    executor.add_node(monitor)
+    reports = []
+    monitor.create_subscription(
+        RadarHealth,
+        "radar_health",
+        reports.append,
+        QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT),
+    )
+    try:
+        peer = Peer(monitor, executor)
+        initial = peer.wait(
+            lambda: next((h for h in reports if h.reason == "NO_SCAN"), None)
+        )
+        child.terminate()
+        child.wait()
+        ended = peer.wait(
+            lambda: next((h for h in reports if h.reason == "DRIVER_EXIT"), None)
+        )
+        assert ended.device_epoch == initial.device_epoch
+        assert ended.health == RadarHealth.FAULT and ended.fault_id != initial.fault_id
+    finally:
+        executor.shutdown()
+        device.destroy_node()
+        monitor.destroy_node()
+        rclpy.shutdown()

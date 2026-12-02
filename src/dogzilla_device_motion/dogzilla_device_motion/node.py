@@ -11,6 +11,13 @@ from threading import Condition, Event, Thread
 from time import monotonic_ns
 
 import rclpy  # type: ignore[import-untyped]
+from dogzilla_interfaces.msg import (  # type: ignore[import-untyped]
+    MotionCapabilities,
+    MotionChallenge,
+    MotionCommand,
+    MotionReceipt,
+)
+from dogzilla_interfaces.srv import BindMotionSession  # type: ignore[import-untyped]
 from rcl_interfaces.msg import ParameterDescriptor  # type: ignore[import-untyped]
 from rclpy.callback_groups import (  # type: ignore[import-untyped]
     MutuallyExclusiveCallbackGroup,
@@ -25,16 +32,9 @@ from rclpy.qos import (  # type: ignore[import-untyped]
 )
 from rclpy.signals import SignalHandlerOptions  # type: ignore[import-untyped]
 
-from dogzilla_interfaces.msg import (  # type: ignore[import-untyped]
-    MotionCapabilities,
-    MotionChallenge,
-    MotionCommand,
-    MotionReceipt,
-)
-from dogzilla_interfaces.srv import BindMotionSession  # type: ignore[import-untyped]
-
 from .backend import Writer, open_writer
 from .execution import AXES, Execution
+from .radar import RadarMonitor
 from .settings import Settings
 
 WorkItem = tuple[
@@ -69,6 +69,12 @@ class MotionDevice(Node):  # type: ignore[misc]
         capabilities = self.create_publisher(MotionCapabilities, "capabilities", state)
         challenge = self.create_publisher(MotionChallenge, "command_challenge", latest)
         receipt = self.create_publisher(MotionReceipt, "receipt", 32)
+        self.radar = RadarMonitor(self, settings, latest)
+
+        def advertise(msg: MotionCapabilities) -> None:
+            self.radar.epoch = msg.device_epoch
+            capabilities.publish(msg)
+
         self._condition = Condition()
         self._priority: deque[WorkItem] = deque()
         self._movement: WorkItem | None = None
@@ -78,7 +84,7 @@ class MotionDevice(Node):  # type: ignore[misc]
             args=(
                 writer_factory,
                 settings,
-                capabilities.publish,
+                advertise,
                 challenge.publish,
                 receipt.publish,
             ),
@@ -209,6 +215,7 @@ class MotionDevice(Node):  # type: ignore[misc]
             self._closing = True
             self._condition.notify_all()
         self._thread.join()
+        self.radar.close()
         super().destroy_node()
 
 

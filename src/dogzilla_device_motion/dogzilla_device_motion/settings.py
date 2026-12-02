@@ -1,5 +1,6 @@
 """Startup-only parameters. Durations are representable in the v1 wire types."""
 
+import math
 from dataclasses import dataclass
 
 
@@ -13,10 +14,22 @@ class Settings:
     max_segment_ms: int = 0
     ready_profiles: str = ""
 
+    radar_max_age_ms: int = 0
+    radar_period_ms: int = 0
+    radar_max_invalid_arc_rad: float = 0.0
+    radar_driver_pid: int = 0
+
     def __post_init__(self) -> None:
         if self.backend not in {"disabled", "mock", "vendor"}:
             raise ValueError("backend must be disabled, mock or vendor")
+        if (
+            self.radar_driver_pid < 0
+            or not 0 <= self.radar_max_invalid_arc_rad < math.tau
+        ):
+            raise ValueError("invalid radar configuration")
         for value in (
+            self.radar_max_age_ms,
+            self.radar_period_ms,
             self.challenge_period_ms,
             self.challenge_window_ms,
             self.peer_timeout_ms,

@@ -548,6 +548,10 @@ def main(argv: list[str] | None = None) -> int:
         commands.add_parser(command).add_argument(
             "--directory", required=True, type=Path
         )
+    consumers = commands.add_parser("consumers")
+    consumers.add_argument("--directory", required=True, type=Path)
+    consumers.add_argument("--max-ray-gap-rad", required=True, type=float)
+    consumers.add_argument("--mapping-bundle", type=Path)
     args = parser.parse_args(argv)
     try:
         if args.command == "export":
@@ -561,6 +565,10 @@ def main(argv: list[str] | None = None) -> int:
                 "directory": str(path),
                 "receipt": str(path / "verification" / "export_receipt.json"),
             }
+        elif args.command == "consumers":
+            from .round_consumers import consume
+
+            result = consume(args.directory, args.max_ray_gap_rad, args.mapping_bundle)
         elif args.command == "verify":
             result = verify_export(args.directory)
         else:
