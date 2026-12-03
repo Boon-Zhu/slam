@@ -103,3 +103,49 @@ clean 在与 prepare 共用的生命周期锁内核验轮次及哈希，再删�
 从项目根目录在已配置的 Humble 开发镜像中执行 `bash scripts/check-capture-round.sh`。该脚本运行 Ruff、严格 mypy、两个包 colcon 构建/测试及旧入口回归，端到端产物保存于 `.local/capture-round-check/e2e/`，测试日志以 `check-<UTC时间>-<PID>.log` 留于同根目录；原版库 PTY 回归需按入口指南显式设置 `DOGZILLA_VENDOR_SOURCE` 并提供 pySerial，未配置该可选输入时会跳过，不能报告为全覆盖通过。验证容器所有 ROS 进程在同一隔离 network/IPC 中；本机本轮观察到 host network+host IPC 的 DDS graph 可见但消息不到的问题，不把它解释为机器人已出现相同故障。
 
 仅运行示例流程时可使用 `round_synthetic.json` 配合 `prepare --synthetic`。测试只验证软件路径；实际 arm64 联调、真实校时、资源接管/释放、雷达退出、usb_cam版本/帧参数、并行写盘负载与丢帧、Wi-Fi中断/导出及实际运动停稳均需单独现场验证。
+
+## 正式 D → C → A 链的旁路采集
+
+现场先按整机流程独立启动正式 A、雷达与 TF、C、D 和本轮所需的 B。A 是控制 UART 的唯一所有者。正式链使用前台旁路命令 `capture-round observe`，只建立 ROS 订阅；原版 `prepare` 和 `capturectl` 属于前文的独立设备试验流程。旁路发现旧 SubmitMotion 服务时拒绝开始。该检查只反映发现时刻，设备占用交接仍由现场流程核实。
+
+```bash
+capture-round --root "$CAPTURE_ROOT" observe --round-id "$ROUND_ID" \
+  --minimum-free-bytes "$DISK_BUDGET" --discovery-s "$DISCOVERY_S" \
+  --stale-after-s "$SOURCE_STALE_S"
+```
+
+在正式 A 的 `motion_device` 节点设置 `feedback_methods`，按轮询顺序填写逗号分隔的方法名，可选 `read_battery`、`read_version`、`read_motor`、`read_roll`、`read_pitch`、`read_yaw` 和 `read_imu_raw`。`feedback_period_ms` 是查询结束到下一次查询的间隔，`feedback_budget_ms` 是单次查询的时间上限，两者都以毫秒计，须按现场预算设置正值。缺少方法、周期、预算或设备执行者时，A 通过 `/capture/device/events` 发布 `FEEDBACK_DISABLED` 并记录原因。
+
+`ROUND_ID` 使用本轮唯一身份，`CAPTURE_ROOT` 使用实际持久挂载的目录。磁盘预算和观测时限由本轮部署提供。合成运行显式加 `--synthetic`。采集目录为 `$CAPTURE_ROOT/$ROUND_ID`；同名目录会拒绝覆盖。前台进程应由 D 或现场终端管理。只有 `recorder_health.json` 中 `ready=true` 且本轮预期来源就绪才可作为录制就绪回执。来源集合含正式协议话题、扫描、TF、相机、A 的原始写入事件 `/capture/device/events`、查询结果 `/capture/device/feedback` 以及启动时发现的其余话题。报告的 `serial_evidence` 对请求、已写、接收和失败未知等操作分别统计片段与字节；`feedback` 按查询方法列出有效／无效条数。每个 `AXIS_WRITE` 的 session_id 和 request_id 分别关联运动会话和命令 UUID，报告用这两个 ID 匹配 command/stop，再按 axis、outcome、expected_bytes、written_bytes 匹配回执中的逐轴记录。A 的 watchdog 自发全停以同一会话、命令 ID 和逐轴回执计入 `matched_device_stop`。缺少 C 命令又无法匹配 A 自发停车回执的记录计入 `no_matching_command`。反向核对时，`missing_axis_write_events` 统计回执已报告尝试写入、但归档未收到匹配原始事件的逐轴记录，重复回执只计一次；其中 A 自发停车的缺项另列 `missing_device_stop_axis_write_events`。detail 的 backend 为 mock 时保留模拟结果；实际 TX 计数只累计 vendor 事件的 write 片段，written_bytes 为 −1 时另计未知。`feedback_sessions` 保留绑定会话和绑定前的空会话（unbound），`feedback_disabled` 汇总未启用原因。缺少预算或现场条件而未采的反馈保留缺项。录制器失败由 D 观察进程退出并经正式保护链处理。结束运动和收尾观察后向录制进程发送 SIGINT；录制器关闭 SQLite、核对每个话题数量、记录空话题，随后生成封存清单。SIGKILL 或断电后的未封存目录保留供人工检查。
+
+`platform.json` 保存运行位置、可用字节、架构、ROS 发行版和容器内 dpkg 依赖版本；缺失依赖报告为 null。宿主挂载映射、镜像身份、现场参数来源另由部署记录提供。封存后复用前文的 `capture-round-archive export/verify/replay`。机器可读消费报告打印到 stdout，可重定向到副本的 `verification/`。
+
+```bash
+capture-round-archive consumers --directory "$EXPORTED_ROUND" \
+  --max-ray-gap-rad "$ANALYSIS_GAP_RAD" --mapping-bundle "$VERIFIED_B_BUNDLE"
+```
+
+该命令退出码 0 和顶层 `analysis_completed=true` 表示报告生成完成。`completeness` 逐项记录扫描时刻 TF、健康头匹配、正式话题／传感器有无数据、测距完整帧数及 B 地图包状态；`field_acceptance` 单列为 `not_evaluated`。该命令先校验采集清单和 SQLite。它按扫描的 header 时间在完整轮次的 tf2 缓存里查询 `base_link`，列出静动混用、多父或静态值变化的子坐标系，并附 TF 话题发布者的图快照。新录制每约 0.5 秒比较端点 GID 并记录变化。Humble SQLite 不保存逐条消息发布者身份，快照间也可能出现未观察到的变更。多个端点共用 TF 话题时，边的归属须补充部署或独立逐消息证据。
+
+C 读取使用正式 `Scan.minimum`，分别输出前半圈、后半圈、全周净空是否有完整测距。缺少健康匹配与时效的历史扫描只验证离线数据输入。每帧的前向最大连续未知角由有效射线各自覆盖一个角度桶、裁到机身前向 ±90° 后取补集计算；分位数采用最近秩。另计 `2π−(N−1)|增量|` 大于分析上限或首尾重叠超容差的帧数，该数描述首末射线中心间距。A 的 `radar_max_invalid_arc_rad`、C 的净空条件与离线分析的 `--max-ray-gap-rad` 具有各自语义。B 的可选地图包按轮次 ID、原生图、PGM 和 YAML 的 SHA-256 核对，包中 readback 来源于 B；省略参数时明确记录未提供结果。独立 B 运行日志建立输入 bag 与输出地图的来源关联。
+
+A 的 `motion_device` 订阅实际 `/scan`，使用自身启动 epoch 发布 `/motion/radar_health`。`radar_max_age_ms`、`radar_period_ms`、`radar_max_invalid_arc_rad` 使用实测配置。配置缺失报告 UNKNOWN，正常判定同时检查 header 年龄、单调时钟接收年龄、连续未知角与采样角间距。可在启动 A 时传入同一 PID 空间中的实际雷达驱动 PID（`radar_driver_pid`），由 Linux pidfd 确认该进程退出并报告 DRIVER_EXIT。省略 PID 时依据扫描报告 NO_SCAN 或 STALE_SCAN。实机停车、雷达安装与采集吞吐仍由现场验证。
+
+### 本地历史交叉核对（2026-12-02）
+
+2026-11-11 动态包 `20261111T162132-97e6f5fe7058` 的原始 manifest SHA-256 为 `cb2b461ca09e8a7aea67d934c832e50a4f1a28edd0f66da1f396af286131616e`。本机核对 30,285 条消息，5,647 帧扫描在各自 header 时刻都取得 `base_link → laser_frame`，三次原轮图快照仅列同一静态节点名。动态包缺相机、独立 IMU 消息、里程计、地图与正式运动话题；11,130 条原始 IMU 反馈和 5,587 条电机反馈均无效。原部署记录为 aarch64、Python 3.10.12，原轮存储可用字节缺记录。另一次本机 Cartographer 回放消费同一 bag，生成的地图包核对为 387 个节点、5 个子图。
+
+下表为 C 的实际 `Scan.minimum` 在本机以 0.02 rad 作为对照分析上限的结果。最大连续未知角统计采用每帧前半圈有效角度桶的补集。各场景中的零值与 NaN 计数可重叠；所有场景的原始采样角步长均在本分析上限内。
+
+| 数据与现场标签 | 帧数／前方半圈未知 | 首末中心间距大于上限 | 含前向零值／NaN 的帧 | 最大连续前向未知角的中位／P95／最大（度） |
+| --- | ---: | ---: | ---: | ---: |
+| 11-11 动态轮 | 5647／5647 | 5107 | 5307／5592 | 1.420／3.192／5.586 |
+| 12-01 固定背景 background-02 | 110／110 | 100 | 106／110 | 1.030／2.395／2.401 |
+| 正前 50 cm 纸板 front | 110／110 | 102 | 57／110 | 0.840／1.596／2.386 |
+| 正前 25 cm 纸板遮挡 occluded | 110／110 | 103 | 87／110 | 0.840／1.594／1.598 |
+| 移开近板 recovered | 110／110 | 100 | 68／110 | 0.850／1.595／2.397 |
+| 左前修正摆位 front-left-02 | 110／110 | 101 | 109／109 | 1.090／1.598／2.394 |
+
+动态轮没有首尾重叠超容差；其余 540 帧通过接缝条件后仍有无效前向测距。全轮前半圈有 21,695 条零值和 11,069 条 NaN。全周净空 5,647 帧均未知，后半圈有 1 帧测距完整。纸板局部方向可以重复取得目标回波，以上汇总解释前半圈何以仍不可判通行。历史 bag 均不含正式 A 雷达健康，回放没有构成 C 的在线保护或物理停车验证。
+
+复算输入分别位于主仓库的 `.local/device-motion-2026-11-11/datasets/`、`.scratch/motion-capability-2026-11-25/field/2026-12-01-radar-static-visibility/<场景>/round`。本轮 JSON 摘要在 `.scratch/rapid-validation-m1-m2/verification/formal-round/`。Cartographer 运行日志和同轮地图包在相邻的 `mapping-replay-2r3Xlz/`。

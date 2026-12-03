@@ -1,0 +1,5 @@
+uint16 protocol_version
+unique_identifier_msgs/UUID request_id
+unique_identifier_msgs/UUID task_id
+---
+string result_json

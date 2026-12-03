@@ -23,6 +23,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/MotionStatus.msg"
   "srv/BindMotionSession.srv"
   "srv/OperatorEvent.srv"
+  "srv/MappingMutation.srv"
+  "srv/MappingQuery.srv"
   DEPENDENCIES std_msgs unique_identifier_msgs
 )
 ament_export_dependencies(rosidl_default_runtime)

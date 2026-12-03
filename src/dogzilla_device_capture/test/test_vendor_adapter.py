@@ -562,6 +562,18 @@ def test_unmodified_library_over_real_pyserial_pty() -> None:
                 assert sample.values == tuple(expected)
             else:
                 assert sample.values == (float(expected),)
+        for axis, magnitude, register in (
+            ("x", -4, 0x30),
+            ("y", 2, 0x31),
+            ("mark_time", 10, 0x3C),
+            ("turn", -30, 0x32),
+        ):
+            motion = adapter.write_axis(axis, magnitude)
+            reset = adapter.write_axis(axis, 0)
+            frames = [c.data for c in motion + reset if c.op == "write"]
+            assert len(frames) == 2
+            assert all(len(f) == 9 and f[4] == register for f in frames)
+            assert frames[0][5] != frames[1][5]
         chunks = adapter.stop()
         assert [chunk.data[4] for chunk in chunks if chunk.op == "write"] == [
             0x30,

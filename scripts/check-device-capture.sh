@@ -15,7 +15,7 @@ export PYTHONDONTWRITEBYTECODE=1
 "$capture_tools_dir/ruff" format --check --isolated --target-version py310 src/dogzilla_device_capture
 colcon --log-base "$capture_build_root/log" build --base-paths src \
   --build-base "$capture_build_root/build" --install-base "$capture_build_root/install" \
-  --packages-select dogzilla_capture_interfaces dogzilla_device_capture
+  --packages-up-to dogzilla_device_capture
 source "$capture_build_root/install/setup.bash"
 "$capture_tools_dir/mypy" --python-version 3.10 --strict \
   src/dogzilla_device_capture/dogzilla_device_capture

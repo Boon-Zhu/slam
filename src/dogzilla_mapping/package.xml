@@ -1,0 +1,24 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>dogzilla_mapping</name>
+  <version>0.1.0</version>
+  <description>Scan-only mapping and online round finalization.</description>
+  <maintainer email="maintainers@example.invalid">DOGZILLA maintainers</maintainer>
+  <license>Proprietary</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <buildtool_depend>ament_cmake_python</buildtool_depend>
+  <exec_depend>ament_index_python</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
+  <depend>ament_index_cpp</depend>
+  <depend>cartographer</depend>
+  <depend>cartographer_ros</depend>
+  <depend>rclcpp</depend>
+  <depend>std_srvs</depend>
+  <depend>tf2_ros</depend>
+  <test_depend>ament_cmake_pytest</test_depend>
+  <test_depend>cartographer_ros_msgs</test_depend>
+  <exec_depend>rclpy</exec_depend>
+  <depend>dogzilla_interfaces</depend>
+  <depend>sensor_msgs</depend>
+  <export><build_type>ament_cmake</build_type></export>
+</package>
