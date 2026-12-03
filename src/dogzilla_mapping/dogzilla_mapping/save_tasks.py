@@ -31,6 +31,7 @@ class SaveTasks:
         *,
         can_retry: Callable[[str], bool] = lambda _: False,
         export: Callable[..., dict[str, Any]] = build_bundle,
+        tolerate_current_damage: bool = False,
     ):
         self.root = root
         self.write_source = write_source
@@ -100,7 +101,8 @@ class SaveTasks:
                         != "succeeded"
                     ):
                         raise OutcomeUnknown("CURRENT_TASK_UNCONFIRMED")
-                    self._verify_committed(current)
+                    if not tolerate_current_damage:
+                        self._verify_committed(current)
             sync(root)
             self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="map-save")
         except BaseException:
@@ -266,6 +268,11 @@ class SaveTasks:
         if error is not None:
             with self.lock:
                 self.worker_errors[task_id] = str(error)
+                try:
+                    with self.transaction() as db:
+                        db.execute("UPDATE state SET revision=revision+1")
+                except sqlite3.Error:
+                    pass
 
     def _execute(self, task_id: str, round_id: str) -> None:
         with self.transaction() as db:

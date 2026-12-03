@@ -1,0 +1,7 @@
+uint16 protocol_version
+unique_identifier_msgs/UUID request_id
+unique_identifier_msgs/UUID expected_instance_id
+unique_identifier_msgs/UUID round_id
+string parameters_json
+---
+string result_json
