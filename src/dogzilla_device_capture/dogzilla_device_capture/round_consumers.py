@@ -187,9 +187,11 @@ def serial_report(bag: Path) -> dict[str, Any]:
                     )
     axes["missing_axis_write_events"] = 0
     axes["missing_device_stop_axis_write_events"] = 0
-    for key, writes in receipts.items():
+    for key, receipt_writes in receipts.items():
         # NOT_ATTEMPTED is a receipt entry, but never produces a raw write event.
-        missing = {write for write in writes - observed_writes[key] if write[1] != 0}
+        missing = {
+            write for write in receipt_writes - observed_writes[key] if write[1] != 0
+        }
         axes["missing_axis_write_events"] += len(missing)
         axes["missing_device_stop_axis_write_events"] += len(missing & local_stops[key])
     return {
