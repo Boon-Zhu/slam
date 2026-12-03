@@ -10,6 +10,7 @@ from time import monotonic
 from typing import Protocol
 
 from .link import NIL, Record, new_id, written_stop
+from .transfer import TransferCoordinator
 
 
 class MappingLink(Protocol):
@@ -19,8 +20,15 @@ class MappingLink(Protocol):
 
 
 class MappingFlow:
-    def __init__(self, link: MappingLink, ledger: Path, capture_root: Path):
+    def __init__(
+        self,
+        link: MappingLink,
+        ledger: Path,
+        capture_root: Path,
+        transfer: TransferCoordinator | None = None,
+    ):
         self.link = link
+        self.transfer = transfer
         self.capture_root = capture_root.resolve()
         self.lease = ledger.with_suffix(ledger.suffix + ".lock").open("a")
         fcntl.flock(self.lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -102,7 +110,24 @@ class MappingFlow:
             "save_preparation": self.preparation(),
             "busy": self._busy(),
             "requests": self.requests(),
+            "transfer": self.transfer.refresh()
+            if self.transfer
+            else {"state": "unconfigured"},
+            "transfer_allowed": self.transfer_allowed(),
         }
+
+    def transfer_allowed(self) -> bool:
+        snapshot = self.snapshot or {}
+        active = snapshot.get("active_round") or {}
+        task = snapshot.get("task") or {}
+        return bool(
+            self.transfer
+            and self.available
+            and not self.pending()
+            and active.get("phase") in ("finished_unsaved", "faulted", "unavailable")
+            and task.get("state") == "failed"
+            and task.get("round_id") == active.get("round_id")
+        )
 
     def _snapshot(self, result: Record) -> bool:
         if result.get("protocol_version") != 1 or not result.get("instance_id"):
@@ -449,6 +474,18 @@ class MappingFlow:
             self._busy() or self.preparation()
         ):
             return {"ok": False, "reason": "MAPPING_REQUEST_PENDING"}
+        if action == "mapping_transfer":
+            if not self.transfer_allowed() or not self.transfer or not self.snapshot:
+                return {"ok": False, "reason": "FAILED_ROUND_AND_RECEIVER_REQUIRED"}
+            if set(data) - {"kinds", "include_capture"}:
+                return {"ok": False, "reason": "INVALID_TRANSFER_SELECTION"}
+            try:
+                receipt = self.transfer.start(
+                    self.snapshot, data.get("kinds"), data.get("include_capture", False)
+                )
+            except (ValueError, KeyError, TypeError) as exc:
+                return {"ok": False, "reason": "TRANSFER_REJECTED", "detail": str(exc)}
+            return {"ok": True, "transfer": receipt, "mapping": self.status()}
         if action == "mapping_start":
             if live or any(f["acknowledgement"] is None for f in self.faults()):
                 return {"ok": False, "reason": "ROUND_CONFLICT"}

@@ -22,6 +22,7 @@ setup(
         "console_scripts": [
             "operator_session = dogzilla_operator.node:main",
             "operatorctl = dogzilla_operator.operator_cli:main",
+            "operator_receive = dogzilla_operator.transfer:main",
         ]
     },
 )

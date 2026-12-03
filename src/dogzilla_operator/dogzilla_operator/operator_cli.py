@@ -111,6 +111,16 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("mapping_status")
     sub.add_parser("mapping_prepare_save").add_argument("--retry-of")
     sub.add_parser("mapping_commit_save").add_argument("command_id")
+    transfer = sub.add_parser("mapping_transfer")
+    maps = transfer.add_mutually_exclusive_group()
+    maps.add_argument(
+        "--kind",
+        dest="kinds",
+        action="append",
+        choices=("pbstream", "pgm", "yaml", "manifest"),
+    )
+    maps.add_argument("--capture-only", action="store_true")
+    transfer.add_argument("--include-capture", action="store_true")
     sub.add_parser("mapping_start").add_argument("capture_round")
     sub.add_parser("mapping_quality_fault").add_argument("reason")
     sub.add_parser("mapping_ack_fault").add_argument("fault_id")
@@ -153,6 +163,12 @@ def main(argv: list[str] | None = None) -> int:
                     with args.output.open("xb") as output:
                         output.write(jpeg)
                     result["file"] = str(args.output.resolve())
+            elif args.action == "mapping_transfer":
+                result = client.call(
+                    "mapping_transfer",
+                    kinds=[] if args.capture_only else args.kinds,
+                    include_capture=args.capture_only or args.include_capture,
+                )
             elif args.action == "confirm_radar":
                 state = client.call("status")
                 context = {

@@ -19,6 +19,14 @@ h1{font-size:1.65rem}button{background:white;color:inherit;border:1px solid #647
 <button id="mapping-prepare-save">准备结束并保存（全停）</button>
 <button id="mapping-commit-save">提交本次已停稳的保存</button>
 <button id="mapping-abandon">显式结束未保存轮</button>
-<div id="mapping-faults"></div><pre id="mapping-status"></pre></section>
+<div id="mapping-faults"></div><h3>机器人保存状态</h3><pre id="mapping-status"></pre>
+<h3>电脑接收（不改变机器人保存结果）</h3>
+<label><input type="checkbox" data-map-kind="pbstream" checked>原生地图</label>
+<label><input type="checkbox" data-map-kind="pgm" checked>PGM</label>
+<label><input type="checkbox" data-map-kind="yaml" checked>YAML</label>
+<label><input type="checkbox" data-map-kind="manifest" checked>清单</label>
+<label><input type="checkbox" id="transfer-capture">本轮封存录包及配置</label>
+<button id="mapping-transfer" disabled>传输所选数据到电脑</button>
+<pre id="transfer-status"></pre></section>
 <details><summary>命令、逐轴回执及限制</summary><pre id="details"></pre></details>
 <script src="/operator.js"></script></html>

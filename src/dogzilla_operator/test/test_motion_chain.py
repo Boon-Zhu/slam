@@ -422,6 +422,17 @@ def test_obstacle_stop_cannot_revive_after_interruption(chain, interruption):
         )
     )
     chain.wait_status(lambda s: s["can_refresh"])
+    # Hold an actual written receipt before exercising the delayed delivery.
+    prior = until(
+        lambda: next(
+            (
+                r
+                for r in chain.messages["receipt"]
+                if r.command_id == barrier.command_id and r.stage == r.WRITTEN
+            ),
+            None,
+        )
+    )
     if interruption == "release":
         assert chain.client.call("release")["operation_id"] == NIL
     else:
@@ -435,11 +446,6 @@ def test_obstacle_stop_cannot_revive_after_interruption(chain, interruption):
         until(withdrawn)
     chain.paused.remove("receipt")
     chain.tread_obstacle = False
-    prior = next(
-        r
-        for r in chain.messages["receipt"]
-        if r.command_id == barrier.command_id and r.stage == r.WRITTEN
-    )
     chain.outputs["receipt"].publish(prior)
     before = len(chain.messages["command"])
     assert not chain.input("forward_low")["ok"]
