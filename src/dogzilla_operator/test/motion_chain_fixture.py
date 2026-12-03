@@ -14,6 +14,7 @@ import rclpy
 from ament_index_python.packages import get_package_prefix
 from dogzilla_interfaces.msg import (
     MotionCapabilities,
+    MotionChallenge,
     MotionCommand,
     MotionReceipt,
     OperationInput,
@@ -108,6 +109,13 @@ class Chain:
                     pub.publish(value)
 
             self.node.create_subscription(msg, "motion/" + key, forward, qos)
+        self.messages["confirmation"] = []
+        self.node.create_subscription(
+            MotionChallenge,
+            "motion/confirmation_challenge",
+            self.messages["confirmation"].append,
+            latest,
+        )
         self.scan_pub = self.node.create_publisher(LaserScan, "scan", latest)
         self.frame = "laser_" + uuid4().hex
         tf = TransformStamped()

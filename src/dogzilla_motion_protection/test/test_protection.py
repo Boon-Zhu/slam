@@ -431,6 +431,11 @@ def test_direction_uses_scan_transform_and_unknown_rays_never_allow_tread():
     rig.scan([(0, float("nan"))], yaw=math.pi)
     assert rig.commands[-1].target.kind == MotionTarget.STOP_ALL
     assert rig.commands[-1].reason == "TREAD_SPACE_UNKNOWN"
+    assert rig.c.status().operation_id == UUID()
+    rig.ack()
+    rig.scan()
+    rig.input(True)
+    assert rig.command().target.kind == MotionTarget.STOP_ALL
 
 
 def test_operator_stop_matches_d_proof_and_does_not_revoke_a_later_operation():

@@ -113,6 +113,7 @@ def serial_report(bag: Path) -> dict[str, Any]:
     commands: set[tuple[str, str]] = set()
     receipts: dict[tuple[str, str], set[tuple[int, ...]]] = defaultdict(set)
     local_stops: dict[tuple[str, str], set[tuple[int, ...]]] = defaultdict(set)
+    observed_writes: dict[tuple[str, str], set[tuple[int, ...]]] = defaultdict(set)
     for topic, msg, _ in messages(
         bag, ("/motion/command", "/motion/stop", "/motion/receipt")
     ):
@@ -161,6 +162,7 @@ def serial_report(bag: Path) -> dict[str, Any]:
                 axes["malformed_detail"] += 1
                 continue
             key = (msg.session_id, msg.request_id)
+            observed_writes[key].add(write)
             if write in local_stops.get(key, set()):
                 axes["matched_device_stop"] += 1
             elif key in commands:
@@ -183,6 +185,15 @@ def serial_report(bag: Path) -> dict[str, Any]:
                     axes["observed_vendor_tx_bytes"] += sum(
                         len(c.data) for c in observed
                     )
+    axes["missing_axis_write_events"] = 0
+    axes["missing_device_stop_axis_write_events"] = 0
+    for key, receipt_writes in receipts.items():
+        # NOT_ATTEMPTED is a receipt entry, but never produces a raw write event.
+        missing = {
+            write for write in receipt_writes - observed_writes[key] if write[1] != 0
+        }
+        axes["missing_axis_write_events"] += len(missing)
+        axes["missing_device_stop_axis_write_events"] += len(missing & local_stops[key])
     return {
         "feedback": dict(feedback),
         "feedback_sessions": dict(sessions),
