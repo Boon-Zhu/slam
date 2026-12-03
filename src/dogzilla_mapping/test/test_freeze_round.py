@@ -272,6 +272,10 @@ def test_public_services_drive_real_round_and_save(tmp_path):
             )
 
         wait_for(peer, scan_fault)
+        # The real coordinator still owns a live RoundWorker and its private
+        # context; SIGINT may invalidate both ROS contexts before cleanup.
+        proc.send_signal(signal.SIGINT)
+        assert proc.wait(20) == 0
     finally:
         peer.destroy_node()
         rclpy.shutdown()

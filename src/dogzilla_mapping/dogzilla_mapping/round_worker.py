@@ -101,7 +101,7 @@ class RoundWorker:
         self.log.close()
         self.executor.shutdown()
         self.node.destroy_node()
-        self.context.shutdown()
+        self.context.try_shutdown()
 
     def _trigger(self, client) -> str:
         future = client.call_async(Trigger.Request())
