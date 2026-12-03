@@ -33,8 +33,10 @@ class OperatorSession:
         margin_ms: int,
         cli_max_duration_ms: int = 0,
         images: ObservationFeed | None = None,
+        mapping=None,
     ):
         self.lock = RLock()
+        self.mapping = mapping
         self.link, self.clock = link, clock
         self.window_ns = window_ms * 1000000
         self.freshness_ns = freshness_ms * 1000000
@@ -90,6 +92,12 @@ class OperatorSession:
                     self.candidate = None
                 del self.clients[token]
                 return {"ok": True}
+            if action.startswith("mapping_"):
+                return (
+                    self.mapping.call(self, conn, action, data)
+                    if self.mapping
+                    else {"ok": False, "reason": "MAPPING_UNCONFIGURED"}
+                )
             if action == "status":
                 return self._status(conn)
             if action == "claim":
@@ -365,6 +373,8 @@ class OperatorSession:
             ):
                 self._stop(self.binding["owner_id"])
             self._update_stop()
+            if self.mapping is not None:
+                self.mapping.tick(self)
 
     def _update_stop(self) -> None:
         if self.stop_record:
@@ -501,6 +511,7 @@ class OperatorSession:
             "session": self.binding.copy(),
             "operation_id": self.operation,
             "active_holds": list(self.holds.values()),
+            "mapping": self.mapping.status() if self.mapping else None,
             "alerts": state.alerts,
             "hide_forward_key": state.hide_forward_key,
             "pending_rear_ack": state.pending_rear_ack,
