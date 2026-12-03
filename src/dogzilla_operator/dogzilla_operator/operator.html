@@ -16,6 +16,10 @@ h1{font-size:1.65rem}button{background:white;color:inherit;border:1px solid #647
 <label>采集轮次 <input id="capture-round"></label>
 <button id="mapping-start">显式开始建图</button>
 <button id="mapping-fault">报告地图重影/质量故障</button>
+<button id="mapping-prepare-save">准备结束并保存（全停）</button>
+<button id="mapping-retry" disabled>重试保存（重新全停）</button>
+<div id="save-failure-options"></div>
+<button id="mapping-commit-save">提交本次已停稳的保存</button>
 <button id="mapping-abandon">显式结束未保存轮</button>
 <div id="mapping-faults"></div><h3>机器人保存状态</h3><pre id="mapping-status"></pre>
 <h3>电脑接收（不改变机器人保存结果）</h3>

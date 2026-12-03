@@ -31,11 +31,23 @@ function paint() {
   const mapping = status.mapping;
   const active = mapping?.snapshot?.active_round;
   const live = active && !["saved", "abandoned"].includes(active.phase);
-  const pending = mapping?.pending?.length;
+  const pending = mapping?.busy || mapping?.pending?.length;
+  const preparation = mapping?.save_preparation;
+  const task = mapping?.snapshot?.task;
+  const options = mapping?.save_failure;
+  $("mapping-prepare-save").disabled = !owner || !live || Boolean(pending) || task?.round_id === active?.round_id;
+  $("mapping-retry").disabled = !owner || !options?.retry_allowed;
+  $("save-failure-options").textContent = options?.retries_remaining == null ? "" :
+    "剩余重试：" + options.retries_remaining + " 次　" +
+    (options.reason || "") + (options.move_allowed ? "　可重新操作挪动机器人（须满足运动保护）" : "") +
+    (options.transfer_allowed ? "　可传输数据到电脑" : "");
+  $("mapping-commit-save").disabled = !owner || Boolean(pending) ||
+    !preparation || preparation.command_id !== status.stop?.command_id ||
+    !status.stop?.written || status.stop?.observed_by !== status.connection;
+  $("mapping-start").disabled = !owner || !mapping?.available || Boolean(live || pending || preparation);
   $("mapping-transfer").disabled = !owner || !mapping?.transfer_allowed || transfer?.state === "sending";
-  $("mapping-start").disabled = !owner || !mapping?.available || Boolean(live || pending);
   $("mapping-fault").disabled = !owner || !live;
-  $("mapping-abandon").disabled = !owner || !live || Boolean(pending);
+  $("mapping-abandon").disabled = !owner || !live || Boolean(pending || preparation);
   $("mapping-faults").replaceChildren();
   for (const fault of mapping?.faults || []) {
     if (fault.acknowledgement) continue;
@@ -112,6 +124,9 @@ $("mapping-transfer").onclick = () => act("mapping_transfer", {
   kinds: [...document.querySelectorAll("[data-map-kind]:checked")].map(k => k.dataset.mapKind),
   include_capture: $("transfer-capture").checked
 });
+$("mapping-prepare-save").onclick = () => { forget(); act("mapping_prepare_save"); };
+$("mapping-retry").onclick = () => { forget(); act("mapping_prepare_save", {retry_of: status.mapping.snapshot.task.task_id}); };
+$("mapping-commit-save").onclick = () => act("mapping_commit_save", {command_id: status.stop.command_id});
 $("mapping-start").onclick = () => act("mapping_start", {capture_round: $("capture-round").value});
 $("mapping-fault").onclick = () => { forget(); act("mapping_quality_fault", {reason: "操作者报告地图质量故障"}); };
 $("mapping-abandon").onclick = () => { if (confirm("结束未保存轮？保留已有地图和数据。")) { forget(); act("mapping_abandon", {reason: "操作者结束未保存轮"}); } };

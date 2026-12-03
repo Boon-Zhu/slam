@@ -119,6 +119,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     maps.add_argument("--capture-only", action="store_true")
     transfer.add_argument("--include-capture", action="store_true")
+    sub.add_parser("mapping_prepare_save").add_argument("--retry-of")
+    sub.add_parser("mapping_commit_save").add_argument("command_id")
     sub.add_parser("mapping_start").add_argument("capture_round")
     sub.add_parser("mapping_quality_fault").add_argument("reason")
     sub.add_parser("mapping_ack_fault").add_argument("fault_id")
@@ -192,6 +194,7 @@ def main(argv: list[str] | None = None) -> int:
                         "human_authorization_id",
                         "capture_round",
                         "fault_id",
+                        "retry_of",
                         "reason",
                     )
                 }

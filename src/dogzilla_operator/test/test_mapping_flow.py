@@ -153,3 +153,57 @@ def test_public_mapping_start_and_fault_confirmation(tmp_path):
         server.shutdown()
         worker.join()
         server.server_close()
+
+
+def test_save_requires_current_stop_and_retains_hold_until_terminal(tmp_path):
+    peer = MappingPeer()
+    round_id = new_id()
+    peer.snapshot["active_round"] = {"round_id": round_id, "phase": "finished_unsaved"}
+    flow = MappingFlow(peer, tmp_path / "mapping.db", tmp_path)
+    session = OperatorSession(
+        SimulatedProtection(),
+        monotonic_ns,
+        500,
+        500,
+        1,
+        cli_max_duration_ms=1000,
+        mapping=flow,
+    )
+    server = create_server(session, 0)
+    worker = Thread(target=server.serve_forever)
+    worker.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}"
+        gui, cli = OperatorClient(url), OperatorClient(url)
+        gui.connect("browser")
+        cli.connect()
+        gui.call("claim")
+        assert not cli.call("mapping_prepare_save")["ok"]
+        assert gui.call("mapping_prepare_save")["ok"]
+        stop = gui.call("status")["stop"]["command_id"]
+        assert not gui.call("mapping_commit_save", command_id=stop)["ok"]
+        assert not cli.call("status")["ready"]
+        assert gui.call("settled", command_id=stop)["ok"]
+        assert gui.call("mapping_commit_save", command_id=stop)["ok"]
+        assert not cli.call("status")["ready"]
+        assert not gui.call("mapping_abandon", reason="cancel")["ok"]
+        peer.available = False
+        assert not cli.call("status")["ready"]
+        peer.available = True
+        assert not cli.call("status")["ready"]
+        assert not gui.call("mapping_prepare_save")["ok"]
+        request_id = next(iter(peer.requests))
+        peer.snapshot["task"] = {
+            "request_id": request_id,
+            "task_id": new_id(),
+            "round_id": round_id,
+            "state": "succeeded",
+        }
+        peer.requests[request_id]["task_id"] = peer.snapshot["task"]["task_id"]
+        peer.snapshot["active_round"]["phase"] = "saved"
+        peer.snapshot["status_revision"] += 1
+        assert not cli.call("status")["mapping"]["pending"]
+    finally:
+        server.shutdown()
+        worker.join()
+        server.server_close()
