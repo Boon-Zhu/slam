@@ -24,6 +24,24 @@ function paint() {
   $("radar").hidden = !status.radar_fault_id || status.radar_fault_id === nil;
   keys.forEach(k => k.classList.toggle("active", down.has(k.dataset.key) &&
     !(k.dataset.key === "ArrowUp" && status.hide_forward_key) && !blocked));
+  $("mapping-status").textContent = JSON.stringify(status.mapping || "建图未配置", null, 2);
+  const owner = status.owner === status.connection;
+  const mapping = status.mapping;
+  const active = mapping?.snapshot?.active_round;
+  const live = active && !["saved", "abandoned"].includes(active.phase);
+  const pending = mapping?.pending?.length;
+  $("mapping-start").disabled = !owner || !mapping?.available || Boolean(live || pending);
+  $("mapping-fault").disabled = !owner || !live;
+  $("mapping-abandon").disabled = !owner || !live || Boolean(pending);
+  $("mapping-faults").replaceChildren();
+  for (const fault of mapping?.faults || []) {
+    if (fault.acknowledgement) continue;
+    const button = document.createElement("button");
+    button.textContent = "确认本次故障：" + fault.reason;
+    button.disabled = !owner || !status.stop?.written;
+    button.onclick = () => { forget(); act("mapping_ack_fault", {fault_id: fault.fault_id}); };
+    $("mapping-faults").append(button);
+  }
   $("details").textContent = JSON.stringify(status, null, 2);
 }
 function forget() {
@@ -87,6 +105,9 @@ async function act(action, data = {}) {
     if (result.session) { status = result; paint(); }
   } catch(error) { fail(error); }
 }
+$("mapping-start").onclick = () => act("mapping_start", {capture_round: $("capture-round").value});
+$("mapping-fault").onclick = () => { forget(); act("mapping_quality_fault", {reason: "操作者报告地图质量故障"}); };
+$("mapping-abandon").onclick = () => { if (confirm("结束未保存轮？保留已有地图和数据。")) { forget(); act("mapping_abandon", {reason: "操作者结束未保存轮"}); } };
 $("claim").onclick = () => act("claim");
 $("stop").onclick = () => { forget(); act("stop"); };
 $("settled").onclick = () => act("settled", {command_id: status.stop.command_id});
@@ -111,6 +132,7 @@ function keyCode(e) {
   return e.code || ({a: "KeyA", A: "KeyA", d: "KeyD", D: "KeyD"}[e.key] || e.key);
 }
 window.addEventListener("keydown", e => {
+  if (["INPUT", "TEXTAREA"].includes(e.target.tagName)) return;
   const code = keyCode(e);
   if (!keys.some(k => k.dataset.key === code)) return;
   e.preventDefault();

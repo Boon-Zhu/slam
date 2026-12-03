@@ -1,0 +1,370 @@
+"""D's mapping ledger and operator-facing workflow; B remains authoritative."""
+
+import fcntl
+import json
+import re
+import sqlite3
+from copy import deepcopy
+from pathlib import Path
+from time import monotonic
+from typing import Protocol
+
+from .link import Record, new_id
+
+
+class MappingLink(Protocol):
+    def read(self) -> Record | None: ...
+    def send(self, operation: str, payload: Record) -> bool: ...
+    def query(self, request_id: str) -> Record | None: ...
+
+
+class MappingFlow:
+    def __init__(self, link: MappingLink, ledger: Path, capture_root: Path):
+        self.link = link
+        self.capture_root = capture_root.resolve()
+        self.lease = ledger.with_suffix(ledger.suffix + ".lock").open("a")
+        fcntl.flock(self.lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.ledger = sqlite3.connect(ledger, check_same_thread=False)
+        self.ledger.execute("PRAGMA synchronous=FULL")
+        self.ledger.execute(
+            "CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY, "
+            "record TEXT NOT NULL, result TEXT)"
+        )
+        self.ledger.execute(
+            "CREATE TABLE IF NOT EXISTS faults (id TEXT PRIMARY KEY, "
+            "record TEXT NOT NULL, acknowledgement TEXT)"
+        )
+        self.ledger.commit()
+        self.snapshot: Record | None = None
+        self.available = False
+        self.retired: set[str] = set()
+        self.runtime_fault = None
+        self.capture_fault = None
+        self.capture_health: Record | None = None
+
+    def pending(self) -> list[Record]:
+        return [
+            json.loads(row[0])
+            for row in self.ledger.execute(
+                "SELECT record FROM requests WHERE result IS NULL ORDER BY rowid"
+            )
+        ]
+
+    def requests(self) -> list[Record]:
+        return [
+            dict(json.loads(record), result=json.loads(result) if result else None)
+            for record, result in self.ledger.execute(
+                "SELECT record, result FROM requests ORDER BY rowid"
+            )
+        ]
+
+    def faults(self) -> list[Record]:
+        return [
+            dict(json.loads(record), acknowledgement=json.loads(ack) if ack else None)
+            for record, ack in self.ledger.execute(
+                "SELECT record, acknowledgement FROM faults ORDER BY rowid"
+            )
+        ]
+
+    def status(self) -> Record:
+        return {
+            "available": self.available,
+            "snapshot": self.snapshot,
+            "faults": self.faults(),
+            "pending": self.pending(),
+            "capture_health": self.capture_health,
+            "requests": self.requests(),
+        }
+
+    def _snapshot(self, result: Record) -> bool:
+        if result.get("protocol_version") != 1 or not result.get("instance_id"):
+            return False
+        identity = result["instance_id"]
+        if identity in self.retired:
+            return False
+        if self.snapshot:
+            old = self.snapshot["instance_id"]
+            if (
+                old == identity
+                and result["status_revision"] < self.snapshot["status_revision"]
+            ):
+                return False
+            if old != identity:
+                self.retired.add(old)
+        self.snapshot = deepcopy(result)
+        return True
+
+    def _fault(self, session, round_id, source, reason, requester=None):
+        if any(
+            f["round_id"] == round_id
+            and f["source"] == source
+            and f["acknowledgement"] is None
+            for f in self.faults()
+        ):
+            return
+        alert = {
+            "fault_id": new_id(),
+            "round_id": round_id,
+            "source": source,
+            "reason": reason,
+            "requester": requester,
+            "session": session.binding.copy(),
+        }
+        with self.ledger:
+            self.ledger.execute(
+                "INSERT INTO faults VALUES (?, ?, NULL)",
+                (alert["fault_id"], json.dumps(alert)),
+            )
+        self._install_fault(session, alert)
+
+    def _install_fault(self, session, fault):
+        key = "MAPPING_FAULT:" + fault["fault_id"]
+        if key not in session.holds:
+            session.holds[key] = {
+                "code": "MAPPING_FAULT",
+                "alert_id": fault["fault_id"],
+                "note": fault["reason"],
+            }
+            if session.binding:
+                session._stop(session.binding["owner_id"])
+
+    def tick(self, session):
+        result = self.link.read()
+        self.available = (
+            result is not None
+            and self._snapshot(result)
+            and (result.get("recovery_state") == "ready")
+        )
+        for pending in self.pending():
+            response = self.link.query(pending["request_id"])
+            if (
+                response
+                and self.available
+                and self.snapshot
+                and response.get("protocol_version") == 1
+                and response.get("instance_id") == self.snapshot["instance_id"]
+                and response.get("status_revision", -1) <= self.snapshot["status_revision"]
+            ):
+                request = response.get("request")
+                if (
+                    request
+                    and request.get("request_id") == pending["request_id"]
+                    and request.get("disposition")
+                    in ("accepted", "executed", "rejected")
+                ):
+                    with self.ledger:
+                        self.ledger.execute(
+                            "UPDATE requests SET result=? WHERE id=?",
+                            (json.dumps(request), pending["request_id"]),
+                        )
+        active = (self.snapshot or {}).get("active_round")
+        runtime = None
+        if (
+            active
+            and active.get("phase")
+            in (
+                "starting",
+                "mapping",
+                "faulted",
+                "unavailable",
+            )
+            and (not self.available or active["phase"] in ("faulted", "unavailable"))
+        ):
+            runtime = (
+                active["round_id"],
+                active.get("reason_code") or "MAPPING_UNAVAILABLE",
+            )
+        if (
+            runtime
+            and runtime != self.runtime_fault
+            and not any(
+                f["round_id"] == runtime[0]
+                and f["source"] == "runtime"
+                and f["reason"] == runtime[1]
+                for f in self.faults()
+            )
+        ):
+            self._fault(session, runtime[0], "runtime", runtime[1])
+        self.runtime_fault = runtime
+        capture_fault = None
+        if active and active["phase"] in ("starting", "mapping"):
+            reference = active.get("input_reference")
+            if self.capture_reference(reference) is None:
+                capture_fault = active["round_id"]
+                if self.capture_fault != capture_fault:
+                    self._fault(
+                        session, capture_fault, "capture", "CAPTURE_INTERRUPTED"
+                    )
+        self.capture_fault = capture_fault
+        if self.snapshot is None or self.pending():
+            if "MAPPING_RECONCILE" not in session.holds:
+                session.holds["MAPPING_RECONCILE"] = {
+                    "code": "MAPPING_RECONCILE",
+                    "alert_id": new_id(),
+                    "note": "等待建图请求同步",
+                }
+                if session.binding:
+                    session._stop(session.binding["owner_id"])
+        else:
+            session.holds.pop("MAPPING_RECONCILE", None)
+        for fault in self.faults():
+            if fault["acknowledgement"] is None:
+                self._install_fault(session, fault)
+
+    def submit(self, session, conn, operation, round_id, parameters):
+        if not self.available or not self.snapshot:
+            return {"ok": False, "reason": "MAPPING_NOT_READY"}
+        if self.pending():
+            return {"ok": False, "reason": "MAPPING_REQUEST_PENDING"}
+        payload = {
+            "protocol_version": 1,
+            "request_id": new_id(),
+            "expected_instance_id": self.snapshot["instance_id"],
+            "round_id": round_id,
+            "parameters": parameters,
+        }
+        record = dict(
+            payload,
+            operation=operation,
+            requester=conn.identity,
+            interface=conn.interface,
+            session=session.binding.copy(),
+        )
+        with self.ledger:
+            self.ledger.execute(
+                "INSERT INTO requests VALUES (?, ?, NULL)",
+                (payload["request_id"], json.dumps(record)),
+            )
+        try:
+            sent = self.link.send(operation, payload)
+        except (OSError, RuntimeError):
+            return {
+                "ok": False,
+                "request_id": payload["request_id"],
+                "reason": "OUTCOME_UNKNOWN",
+            }
+        if not sent:
+            with self.ledger:
+                self.ledger.execute(
+                    "UPDATE requests SET result=? WHERE id=?",
+                    (json.dumps({"disposition": "not_sent"}), payload["request_id"]),
+                )
+        return {
+            "ok": sent,
+            "request_id": payload["request_id"],
+            "reason": "OUTCOME_UNKNOWN" if sent else "REQUEST_NOT_SENT",
+        }
+
+    def capture_reference(self, round_id):
+        if (
+            not isinstance(round_id, str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", round_id)
+            or round_id == "current"
+        ):
+            return None
+        directory = self.capture_root / round_id
+        try:
+            if directory.resolve() != directory:
+                return None
+            state = json.loads((directory / "round.json").read_text())
+            health = json.loads((directory / "recorder_health.json").read_text())
+            config = json.loads((directory / "recording_config.json").read_text())
+            self.capture_health = {
+                "round_id": round_id,
+                "ready": health.get("ready") is True,
+                "waiting": health.get("waiting", []),
+                "interrupted": health.get("interrupted", []),
+                "scan_count": health.get("sources", {})
+                .get("/scan", {})
+                .get("count", 0),
+                "updated_mono": health.get("updated_mono"),
+                "usable": False,
+            }
+            if (
+                config.get("formal_observer") is not True
+                or not (directory / "bag").is_dir()
+                or health.get("pid") != state.get("pid")
+                or health.get("closed") is not False
+                or health.get("fatal")
+                or not 0 <= monotonic() - health.get("updated_mono", -1) <= 2
+                or health.get("sources", {}).get("/scan", {}).get("count", 0) <= 0
+                or not health.get("sources", {}).get("/scan", {}).get("ready")
+                or health.get("sources", {}).get("/scan", {}).get("interrupted")
+                or state.get("round_id") != round_id
+                or state.get("mode") != "formal_observer"
+                or state.get("state") != "recording_requested"
+            ):
+                return None
+        except (OSError, ValueError, TypeError, AttributeError):
+            self.capture_health = {"round_id": round_id, "usable": False}
+            return None
+        self.capture_health["usable"] = True
+        return round_id
+
+    def call(self, session, conn, action, data):
+        if action == "mapping_status":
+            return {"ok": True, "mapping": self.status()}
+        if conn.identity != session.binding.get("owner_id"):
+            return {"ok": False, "reason": "OWNER_REQUIRED"}
+        if session.candidate or session.needs_rebind:
+            return {"ok": False, "reason": "CURRENT_SESSION_REQUIRED"}
+        active = (self.snapshot or {}).get("active_round")
+        round_id = active["round_id"] if active else None
+        live = active and active["phase"] not in ("saved", "abandoned")
+        if action == "mapping_start":
+            if live or any(f["acknowledgement"] is None for f in self.faults()):
+                return {"ok": False, "reason": "ROUND_CONFLICT"}
+            reference = self.capture_reference(data.get("capture_round"))
+            if reference is None:
+                return {"ok": False, "reason": "CAPTURE_ROUND_REQUIRED"}
+            return self.submit(
+                session,
+                conn,
+                "start_round",
+                new_id(),
+                {"input_reference": reference, "config_reference": "scan_only"},
+            )
+        if action == "mapping_quality_fault":
+            reason = data.get("reason")
+            if not live or not isinstance(reason, str) or not reason.strip():
+                return {"ok": False, "reason": "ACTIVE_ROUND_AND_REASON_REQUIRED"}
+            self._fault(session, round_id, "quality", reason, conn.identity)
+            return session._status(conn)
+        if action == "mapping_ack_fault":
+            fault = next(
+                (
+                    f
+                    for f in self.faults()
+                    if f["fault_id"] == data.get("fault_id")
+                    and f["acknowledgement"] is None
+                ),
+                None,
+            )
+            if fault is None or not session._status(conn)["stop"].get("written"):
+                return {"ok": False, "reason": "CURRENT_FAULT_AND_STOP_REQUIRED"}
+            ack = {
+                "requester": conn.identity,
+                "session": session.binding.copy(),
+                "stop": session.stop_record.copy(),
+            }
+            with self.ledger:
+                self.ledger.execute(
+                    "UPDATE faults SET acknowledgement=? WHERE id=?",
+                    (json.dumps(ack), fault["fault_id"]),
+                )
+            session.holds.pop("MAPPING_FAULT:" + fault["fault_id"], None)
+            session._stop(conn.identity)
+            return session._status(conn)
+        if action == "mapping_abandon":
+            reason = data.get("reason")
+            if (
+                not live
+                or not isinstance(reason, str)
+                or not reason.strip()
+                or any(f["acknowledgement"] is None for f in self.faults())
+            ):
+                return {"ok": False, "reason": "ROUND_AND_CONFIRMED_FAULTS_REQUIRED"}
+            return self.submit(
+                session, conn, "abandon_round", round_id, {"reason": reason}
+            )
+        return {"ok": False, "reason": "UNKNOWN_MAPPING_ACTION"}
