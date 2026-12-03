@@ -29,10 +29,15 @@ function paint() {
   const mapping = status.mapping;
   const active = mapping?.snapshot?.active_round;
   const live = active && !["saved", "abandoned"].includes(active.phase);
-  const pending = mapping?.pending?.length;
-  $("mapping-start").disabled = !owner || !mapping?.available || Boolean(live || pending);
+  const pending = mapping?.busy || mapping?.pending?.length;
+  const preparation = mapping?.save_preparation;
+  $("mapping-prepare-save").disabled = !owner || !live || Boolean(pending);
+  $("mapping-commit-save").disabled = !owner || Boolean(pending) ||
+    !preparation || preparation.command_id !== status.stop?.command_id ||
+    !status.stop?.written || status.stop?.observed_by !== status.connection;
+  $("mapping-start").disabled = !owner || !mapping?.available || Boolean(live || pending || preparation);
   $("mapping-fault").disabled = !owner || !live;
-  $("mapping-abandon").disabled = !owner || !live || Boolean(pending);
+  $("mapping-abandon").disabled = !owner || !live || Boolean(pending || preparation);
   $("mapping-faults").replaceChildren();
   for (const fault of mapping?.faults || []) {
     if (fault.acknowledgement) continue;
@@ -105,6 +110,8 @@ async function act(action, data = {}) {
     if (result.session) { status = result; paint(); }
   } catch(error) { fail(error); }
 }
+$("mapping-prepare-save").onclick = () => { forget(); act("mapping_prepare_save"); };
+$("mapping-commit-save").onclick = () => act("mapping_commit_save", {command_id: status.stop.command_id});
 $("mapping-start").onclick = () => act("mapping_start", {capture_round: $("capture-round").value});
 $("mapping-fault").onclick = () => { forget(); act("mapping_quality_fault", {reason: "操作者报告地图质量故障"}); };
 $("mapping-abandon").onclick = () => { if (confirm("结束未保存轮？保留已有地图和数据。")) { forget(); act("mapping_abandon", {reason: "操作者结束未保存轮"}); } };

@@ -34,7 +34,10 @@ class RosMapping:
             if future.done():
                 del self.readers[key]
                 try:
-                    self.results[key] = (json.loads(future.result().result_json), sent_at)
+                    self.results[key] = (
+                        json.loads(future.result().result_json),
+                        sent_at,
+                    )
                 except (ValueError, RuntimeError, AttributeError):
                     pass
             elif now - sent_at >= self.status_ns:
@@ -65,7 +68,13 @@ class RosMapping:
             elif monotonic_ns() - at >= self.status_ns:
                 client.remove_pending_request(future)
                 del self.writes[key]
-        if not self.reader.service_is_ready() or not all(client.service_is_ready() for client in self.clients.values()):
+        if not self.reader.service_is_ready() or not all(
+            client.service_is_ready() for client in self.clients.values()
+        ):
+            self.results.clear()
+            for future, _ in self.readers.values():
+                self.reader.remove_pending_request(future)
+            self.readers.clear()
             return None
         return self._query(NIL)
 

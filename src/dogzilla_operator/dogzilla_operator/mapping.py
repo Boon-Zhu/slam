@@ -9,7 +9,7 @@ from pathlib import Path
 from time import monotonic
 from typing import Protocol
 
-from .link import Record, new_id
+from .link import NIL, Record, new_id, written_stop
 
 
 class MappingLink(Protocol):
@@ -34,6 +34,9 @@ class MappingFlow:
             "CREATE TABLE IF NOT EXISTS faults (id TEXT PRIMARY KEY, "
             "record TEXT NOT NULL, acknowledgement TEXT)"
         )
+        self.ledger.execute(
+            "CREATE TABLE IF NOT EXISTS save_preparation (id INTEGER PRIMARY KEY, record TEXT NOT NULL)"
+        )
         self.ledger.commit()
         self.snapshot: Record | None = None
         self.available = False
@@ -41,6 +44,29 @@ class MappingFlow:
         self.runtime_fault = None
         self.capture_fault = None
         self.capture_health: Record | None = None
+
+    def preparation(self) -> Record | None:
+        row = self.ledger.execute(
+            "SELECT record FROM save_preparation WHERE id=1"
+        ).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def _save_hold(self, session):
+        session.holds.setdefault(
+            "MAPPING_SAVE",
+            {"code": "MAPPING_SAVE", "alert_id": new_id(), "note": "保存结果待确认"},
+        )
+
+    def _busy(self):
+        snapshot = self.snapshot or {}
+        task = snapshot.get("task") or {}
+        active = snapshot.get("active_round") or {}
+        return (
+            not self.available
+            or bool(self.pending())
+            or task.get("state") in ("accepted", "running", "unknown", "reconciling")
+            or active.get("phase") == "finalizing"
+        )
 
     def pending(self) -> list[Record]:
         return [
@@ -73,6 +99,8 @@ class MappingFlow:
             "faults": self.faults(),
             "pending": self.pending(),
             "capture_health": self.capture_health,
+            "save_preparation": self.preparation(),
+            "busy": self._busy(),
             "requests": self.requests(),
         }
 
@@ -143,19 +171,41 @@ class MappingFlow:
                 and self.snapshot
                 and response.get("protocol_version") == 1
                 and response.get("instance_id") == self.snapshot["instance_id"]
-                and response.get("status_revision", -1) <= self.snapshot["status_revision"]
+                and response.get("recovery_state") == "ready"
+                and response.get("status_revision", -1)
+                == self.snapshot["status_revision"]
             ):
                 request = response.get("request")
+                task = response.get("task") or {}
+                is_save = pending["operation"] in ("finish_and_save", "retry_save")
+                terminal = (
+                    request
+                    and request.get("disposition") == "rejected"
+                    or request
+                    and task.get("request_id") == pending["request_id"]
+                    and task.get("round_id") == pending["round_id"]
+                    and task.get("task_id") == request.get("task_id")
+                    and bool(task.get("task_id"))
+                    and task.get("state") in ("succeeded", "failed")
+                )
                 if (
                     request
                     and request.get("request_id") == pending["request_id"]
+                    and request.get("operation") == pending["operation"]
+                    and request.get("round_id") == pending["round_id"]
+                    and (not is_save or terminal)
                     and request.get("disposition")
                     in ("accepted", "executed", "rejected")
                 ):
                     with self.ledger:
                         self.ledger.execute(
                             "UPDATE requests SET result=? WHERE id=?",
-                            (json.dumps(request), pending["request_id"]),
+                            (
+                                json.dumps(
+                                    dict(request, task=task if is_save else None)
+                                ),
+                                pending["request_id"],
+                            ),
                         )
         active = (self.snapshot or {}).get("active_round")
         runtime = None
@@ -196,17 +246,22 @@ class MappingFlow:
                         session, capture_fault, "capture", "CAPTURE_INTERRUPTED"
                     )
         self.capture_fault = capture_fault
-        if self.snapshot is None or self.pending():
+        if self._busy():
             if "MAPPING_RECONCILE" not in session.holds:
                 session.holds["MAPPING_RECONCILE"] = {
                     "code": "MAPPING_RECONCILE",
                     "alert_id": new_id(),
                     "note": "等待建图请求同步",
                 }
-                if session.binding:
+                if session.binding and not self.preparation():
                     session._stop(session.binding["owner_id"])
         else:
             session.holds.pop("MAPPING_RECONCILE", None)
+        preparation = self.preparation()
+        if preparation or self._busy():
+            self._save_hold(session)
+        else:
+            session.holds.pop("MAPPING_SAVE", None)
         for fault in self.faults():
             if fault["acknowledgement"] is None:
                 self._install_fault(session, fault)
@@ -235,6 +290,9 @@ class MappingFlow:
                 "INSERT INTO requests VALUES (?, ?, NULL)",
                 (payload["request_id"], json.dumps(record)),
             )
+            if operation in ("finish_and_save", "retry_save"):
+                self.ledger.execute("DELETE FROM save_preparation")
+                self._save_hold(session)
         try:
             sent = self.link.send(operation, payload)
         except (OSError, RuntimeError):
@@ -311,6 +369,86 @@ class MappingFlow:
         active = (self.snapshot or {}).get("active_round")
         round_id = active["round_id"] if active else None
         live = active and active["phase"] not in ("saved", "abandoned")
+        if action == "mapping_prepare_save":
+            if self._busy() or not live:
+                return {"ok": False, "reason": "MAPPING_NOT_READY"}
+            retry_of = data.get("retry_of")
+            task = self.snapshot.get("task") or {}
+            if retry_of is not None:
+                if (
+                    task.get("task_id") != retry_of
+                    or task.get("state") != "failed"
+                    or task.get("retryable") is not True
+                    or task.get("round_id") != round_id
+                ):
+                    return {"ok": False, "reason": "NOT_RETRYABLE"}
+            elif task.get("round_id") == round_id:
+                return {"ok": False, "reason": "SAVE_ALREADY_ATTEMPTED"}
+            preparation = {
+                "round_id": round_id,
+                "session": session.binding.copy(),
+                "retry_of": retry_of,
+                "command_id": None,
+                "instance_id": self.snapshot["instance_id"],
+            }
+            with self.ledger:
+                self.ledger.execute(
+                    "INSERT OR REPLACE INTO save_preparation VALUES (1, ?)",
+                    (json.dumps(preparation),),
+                )
+            self._save_hold(session)
+            session._stop(conn.identity)
+            preparation["command_id"] = session.stop_record["command_id"]
+            with self.ledger:
+                self.ledger.execute(
+                    "UPDATE save_preparation SET record=? WHERE id=1",
+                    (json.dumps(preparation),),
+                )
+            return session._status(conn)
+        if action == "mapping_commit_save":
+            preparation = self.preparation()
+            if self._busy() or not preparation or not live:
+                return {"ok": False, "reason": "SAVE_PREPARATION_REQUIRED"}
+            command_id = data.get("command_id")
+            if (
+                not command_id
+                or command_id != preparation["command_id"]
+                or preparation["session"] != session.binding
+                or preparation["round_id"] != round_id
+                or preparation["instance_id"] != self.snapshot["instance_id"]
+                or command_id != session.stop_record.get("command_id")
+                or session.stop_record.get("observed_by") != conn.identity
+                or session.link.read().session != session.binding
+            ):
+                return {"ok": False, "reason": "MATCHED_STOP_REQUIRED"}
+            command, receipt = session.link.proof(command_id)
+            if not written_stop(session.binding, command_id, command, receipt):
+                return {"ok": False, "reason": "MATCHED_STOP_REQUIRED"}
+            if not receipt.get("event_id") or receipt["event_id"] == NIL:
+                return {"ok": False, "reason": "MATCHED_STOP_REQUIRED"}
+            parameters = {
+                "stop_ref": {
+                    "round_id": round_id,
+                    "motion_session_id": session.binding["session_id"],
+                    "command_id": command_id,
+                    "receipt_reference": receipt["event_id"],
+                    "settled_reference": conn.identity + ":" + command_id,
+                }
+            }
+            retry_of = preparation["retry_of"]
+            if retry_of:
+                parameters["retry_of"] = retry_of
+            return self.submit(
+                session,
+                conn,
+                "retry_save" if retry_of else "finish_and_save",
+                round_id,
+                parameters,
+            )
+        if action in ("mapping_start", "mapping_abandon") and (
+            self._busy() or self.preparation()
+        ):
+            return {"ok": False, "reason": "MAPPING_REQUEST_PENDING"}
         if action == "mapping_start":
             if live or any(f["acknowledgement"] is None for f in self.faults()):
                 return {"ok": False, "reason": "ROUND_CONFLICT"}
