@@ -41,6 +41,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--mapping-ledger", type=Path)
     parser.add_argument("--capture-root", type=Path)
+    parser.add_argument(
+        "--receiver-port", type=int, help="电脑接收器的本机/SSH 反向隧道端口"
+    )
     parser.add_argument("--input-window-ms", type=int)
     parser.add_argument("--source-timeout-ms", type=int)
     parser.add_argument("--timing-margin-ms", type=int)
@@ -53,6 +56,15 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument("--image-max-age-ms", type=int, help="现场确定的画面最长有效期")
     args, ros_args = parser.parse_known_args(argv)
+    if args.receiver_port is not None and (
+        not 0 < args.receiver_port <= 65535
+        or not args.mapping_ledger
+        or not args.capture_root
+        or args.simulate
+    ):
+        parser.error(
+            "receiver requires real mapping configuration and valid loopback port"
+        )
     logging.basicConfig(level=logging.INFO)
     timing = [
         args.input_window_ms,
@@ -129,8 +141,18 @@ def main(argv: list[str] | None = None) -> None:
             from .mapping import MappingFlow
             from .mapping_ros import RosMapping
 
+            from .transfer import TransferCoordinator
+
+            transfer = (
+                TransferCoordinator(args.receiver_port, args.capture_root)
+                if args.receiver_port
+                else None
+            )
             session.mapping = MappingFlow(
-                RosMapping(node, status, retry), args.mapping_ledger, args.capture_root
+                RosMapping(node, status, retry),
+                args.mapping_ledger,
+                args.capture_root,
+                transfer=transfer,
             )
         protected.attach(session)
         install_timers(

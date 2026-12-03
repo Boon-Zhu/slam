@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import http.client
 import json
+import os
 import re
 import threading
 import uuid
@@ -37,7 +38,10 @@ def _uuid(value: str) -> str:
 
 def _save_receipt(directory: Path, receipt: dict[str, Any]) -> None:
     temporary = directory / "receipt.json.tmp"
-    temporary.write_text(json.dumps(receipt, ensure_ascii=False, indent=2))
+    with temporary.open("w") as stream:
+        json.dump(receipt, stream, ensure_ascii=False, indent=2)
+        stream.flush()
+        os.fsync(stream.fileno())
     temporary.replace(directory / "receipt.json")
 
 
@@ -118,10 +122,18 @@ def serve_receiver(root: Path, port: int, ready: Any = None) -> None:
                         or not HEX.fullmatch(f["digest"])
                     ):
                         raise ValueError("invalid file identity")
+                expected_length = len(line) + sum(
+                    f["size"] for f in files if f["state"] == "available"
+                )
+                if int(self.headers.get("Content-Length", "-1")) != expected_length:
+                    raise ValueError("content length does not match selected files")
                 directory = root / round_id / transfer_id
                 directory.mkdir(parents=True)
                 receipt = {
                     "task_id": manifest.get("task_id"),
+                    "config_reference": manifest.get("config_reference"),
+                    "config_digest": manifest.get("config_digest"),
+                    "candidate_version": manifest.get("candidate_version"),
                     "round_id": round_id,
                     "transfer_id": transfer_id,
                     "state": "receiving",
@@ -154,6 +166,8 @@ def serve_receiver(root: Path, port: int, ready: Any = None) -> None:
                             stream.write(block)
                             f["received_size"] += len(block)
                             digest.update(block)
+                        stream.flush()
+                        os.fsync(stream.fileno())
                     f["received_digest"] = digest.hexdigest()
                     if f["received_digest"] == f["digest"]:
                         partial.rename(target)
@@ -174,6 +188,11 @@ def serve_receiver(root: Path, port: int, ready: Any = None) -> None:
             self._reply(receipt)
 
         def do_GET(self) -> None:
+            if self.headers.get("Origin") or not re.fullmatch(
+                r"127\.0\.0\.1:[0-9]+", self.headers.get("Host", "")
+            ):
+                self.send_error(403)
+                return
             try:
                 _, verb, round_id, transfer_id = self.path.split("/")
                 if verb != "receipt":
@@ -246,6 +265,9 @@ class TransferCoordinator:
                 "round_id": round_id,
                 "transfer_id": str(uuid.uuid4()),
                 "task_id": task.get("task_id"),
+                "config_reference": round_data.get("config_reference"),
+                "config_digest": round_data.get("config_digest"),
+                "candidate_version": round_data.get("candidate_version"),
             }
             self.result = {**identity, "state": "sending"}
             self.worker = threading.Thread(
@@ -274,11 +296,17 @@ class TransferCoordinator:
         result: dict[str, Any] = {**identity, "state": "unknown"}
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
         try:
-            available = {
-                f["kind"]: f
-                for f in snapshot.get("files", [])
-                if f.get("round_id") == round_id
-            }
+            available: dict[str, Any] = {}
+            for f in snapshot.get("files", []):
+                if (
+                    f.get("round_id") != round_id
+                    or f.get("task_id") != identity["task_id"]
+                ):
+                    continue
+                kind = f["kind"]
+                previous = available.get(kind, {})
+                if previous.get("state") != "available":
+                    available[kind] = f
             for kind in MAP_NAMES if kinds is None else kinds:
                 name = MAP_NAMES[kind]
                 f = available.get(kind, {})
@@ -404,8 +432,12 @@ class TransferCoordinator:
             raise ValueError("capture round mismatch")
         manifest = json.loads((directory / "manifest.json").read_text())
         entries = dict(manifest["files"])
-        if "bag/metadata.yaml" not in entries or not any(
-            name.startswith("bag/") and name.endswith(".db3") for name in entries
+        if (
+            "recording_config.json" not in entries
+            or "bag/metadata.yaml" not in entries
+            or not any(
+                name.startswith("bag/") and name.endswith(".db3") for name in entries
+            )
         ):
             raise ValueError("sealed round does not contain a recording")
         if any(not _safe_name(name) for name in entries):
