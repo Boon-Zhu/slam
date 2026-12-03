@@ -4,6 +4,7 @@ import shutil
 import signal
 import sys
 from collections.abc import Callable
+from pathlib import Path
 from threading import Event, Thread
 from time import monotonic_ns
 from typing import Any
@@ -38,6 +39,8 @@ def main(argv: list[str] | None = None) -> None:
         "--simulate", action="store_true", help="使用内存 C/A；不会连接 ROS"
     )
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--mapping-ledger", type=Path)
+    parser.add_argument("--capture-root", type=Path)
     parser.add_argument("--input-window-ms", type=int)
     parser.add_argument("--source-timeout-ms", type=int)
     parser.add_argument("--timing-margin-ms", type=int)
@@ -120,6 +123,15 @@ def main(argv: list[str] | None = None) -> None:
         session = OperatorSession(
             protected, monotonic_ns, window, source, margin, cli_max, images
         )
+        if args.mapping_ledger or args.capture_root:
+            if not args.mapping_ledger or not args.capture_root:
+                parser.error("mapping ledger and capture root must both be supplied")
+            from .mapping import MappingFlow
+            from .mapping_ros import RosMapping
+
+            session.mapping = MappingFlow(
+                RosMapping(node, status, retry), args.mapping_ledger, args.capture_root
+            )
         protected.attach(session)
         install_timers(
             node, session.tick, protected.service_tick, window, source, retry
