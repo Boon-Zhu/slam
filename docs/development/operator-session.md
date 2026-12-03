@@ -91,3 +91,54 @@ ros2 run dogzilla_operator operatorctl --session /tmp/dogzilla-image observe --o
 断流或帧过期会撤销操作、请求全停并上报 `IMAGE_STALE`。解码器重连后，重新运行 `observe` 并明确发起下一次 `move`。若 C/A 重启导致图像会话重绑，先在新绑定上显式 `stop` 并取得匹配回执。配置缺失、回执待核或尚未取得停后画面时，仍可查询状态和请求停止。直接观察人员可使用自己的浏览器或 CLI 走正常全停交接。
 
 雷达降级由直接观察的持权人确认。图像 CLI 不具备代交授权能力。现场浏览器明确确认或人员运行 `confirm_radar 故障UUID 现场授权UUID` 时，D 为当前绑定、当前故障签发限时一次性确认请求，核对后记录持权人、会话、故障、授权和事件 ID。`last_radar_authorization` 与 D 日志用于查询提交证据。C 的受理结果、许可剩余时间由原状态字段报告。
+
+## 保存失败后传送证据到电脑
+
+#29 软件路径。D 与 B、采集目录均在 Pi 时，电脑接收器是独立进程和独立存储目录。
+先确认电脑有足够剩余空间，在电脑已构建并加载 overlay 的终端运行：
+
+```bash
+ros2 run dogzilla_operator operator_receive --root /绝对路径/received-rounds --port 8766
+```
+
+仅绑定 IPv4 回环地址。另一个电脑终端使用已核实的 SSH 连接（以下主机占位符须换成现场配置），
+为浏览器/CLI 建立本地转发，为接收器建立反向转发：
+
+```bash
+ssh -N -o ExitOnForwardFailure=yes \
+  -L 127.0.0.1:8765:127.0.0.1:8765 \
+  -R 127.0.0.1:8766:127.0.0.1:8766 pi@PI_HOST
+```
+
+经授权启动正式 D 时，在其余正式参数之外增加
+`--mapping-ledger /绝对路径/d-mapping.db --capture-root /绝对路径/采集根目录 --receiver-port 8766`。
+接收器与隧道属于受信任现场环境，不开放到外部网络。保持 SSH 主机密钥核验。
+D 不允许操作者输入任意源路径或远端地址；地图来自 B 的当前失败尝试清单，
+录包来自该建图轮绑定的已封存采集轮。封存操作沿用[采集轮次指南](device-capture-round.md)，
+未封存不得发送录包，选择失败会在电脑回执报告缺失。
+
+B 已明确本轮失败、后台结束且权威状态可查询时，持权人可在页面勾选地图文件及
+封存录包，再点「传输所选数据到电脑」。取消全部地图文件并勾选录包即仅传录包。
+CLI 使用相同 D API（以下以已有连接凭证为例）：
+
+```bash
+ros2 run dogzilla_operator operatorctl --session /tmp/dogzilla-console mapping_status
+ros2 run dogzilla_operator operatorctl --session /tmp/dogzilla-console mapping_transfer --kind pgm --kind yaml
+ros2 run dogzilla_operator operatorctl --session /tmp/dogzilla-console mapping_transfer --include-capture
+ros2 run dogzilla_operator operatorctl --session /tmp/dogzilla-console mapping_transfer --capture-only
+```
+
+上面三条传输命令是不同选择示例，不必依次执行。无 `--kind` 时选择全部地图种类。
+每个操作产生新的 `transfer_id`；电脑目录为
+`<root>/<mapping_round_id>/<transfer_id>/`，含逐项 `receipt.json`。
+D 发送文件流，不预先在 Pi 复制整包。只有电脑核对实际大小与 SHA-256 后才将单项
+`.partial` 更名为正式文件；整个选择集核验完成才报告 `complete`。
+`partial` 可包含已收到、缺失、损坏、被中断或摘要错误项；`unknown` 表示 D
+未取得可靠回执，要查电脑端目录，不能推断未收到。部分副本、各次回执和 Pi 源文件保留。
+录包接收还核对封存清单及采集轮次；此处不验证实际 ROS 回放或地图质量。
+仅录包校验成功显示「已收到录包，待重建」。
+
+浏览器和 CLI 的 `mapping_status` 同时报告 B 保存任务、旧 current、剩余重试次数
+与最近一次电脑接收状态。传送不改变 B 的任务、current、重试资格，也不自动结束轮次。
+需要另开新轮时由持权人独立执行 `mapping_abandon 原因`，再显式开轮。
+这里的分进程本地流式测试不是 Pi/SSH 网络现场验收，实际部署和资源压力仍需核实。

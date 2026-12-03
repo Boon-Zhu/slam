@@ -45,7 +45,7 @@ docs/
 | 文档 | 内容简介 |
 | --- | --- |
 | [windows-setup.md](development/windows-setup.md) | 面向全新 Windows 环境的 WSL2 Ubuntu 22.04、Humble、Python、GitHub CLI 与 SSH 安装、自检和使用指南。 |
-| [operator-session.md](development/operator-session.md) | 浏览器与结构化 CLI 的控制权、限时输入、RTMP 取帧与图像授权、模拟验收及正式 ROS 连接参数。 |
+| [operator-session.md](development/operator-session.md) | 浏览器与结构化 CLI 的控制权、限时输入、RTMP 取帧与图像授权、模拟验收、正式 ROS 连接参数及失败轮电脑流式接收。 |
 | [device-capture-round.md](development/device-capture-round.md) | 分步设备试验、正式链旁路录制、封存导出、按扫描时刻核对 TF 与 B/C 同轮消费。 |
 | [device-capture-entry.md](development/device-capture-entry.md) | 首次采集 ROS 控制与反馈入口的构建、mock、真机接管前提、命令、原始反馈及关闭审计语义。 |
 | [device-motion-data.md](development/device-motion-data.md) | 无相机阶段数据使用总览，按轮次与 A/B/C/D 开发任务引导阅读。 |

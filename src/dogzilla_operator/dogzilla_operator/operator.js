@@ -24,12 +24,15 @@ function paint() {
   $("radar").hidden = !status.radar_fault_id || status.radar_fault_id === nil;
   keys.forEach(k => k.classList.toggle("active", down.has(k.dataset.key) &&
     !(k.dataset.key === "ArrowUp" && status.hide_forward_key) && !blocked));
-  $("mapping-status").textContent = JSON.stringify(status.mapping || "建图未配置", null, 2);
+  const {transfer, ...robotMapping} = status.mapping || {};
+  $("mapping-status").textContent = JSON.stringify(status.mapping ? robotMapping : "建图未配置", null, 2);
+  $("transfer-status").textContent = JSON.stringify(transfer || "接收器未配置", null, 2);
   const owner = status.owner === status.connection;
   const mapping = status.mapping;
   const active = mapping?.snapshot?.active_round;
   const live = active && !["saved", "abandoned"].includes(active.phase);
   const pending = mapping?.pending?.length;
+  $("mapping-transfer").disabled = !owner || !mapping?.transfer_allowed || transfer?.state === "sending";
   $("mapping-start").disabled = !owner || !mapping?.available || Boolean(live || pending);
   $("mapping-fault").disabled = !owner || !live;
   $("mapping-abandon").disabled = !owner || !live || Boolean(pending);
@@ -105,6 +108,10 @@ async function act(action, data = {}) {
     if (result.session) { status = result; paint(); }
   } catch(error) { fail(error); }
 }
+$("mapping-transfer").onclick = () => act("mapping_transfer", {
+  kinds: [...document.querySelectorAll("[data-map-kind]:checked")].map(k => k.dataset.mapKind),
+  include_capture: $("transfer-capture").checked
+});
 $("mapping-start").onclick = () => act("mapping_start", {capture_round: $("capture-round").value});
 $("mapping-fault").onclick = () => { forget(); act("mapping_quality_fault", {reason: "操作者报告地图质量故障"}); };
 $("mapping-abandon").onclick = () => { if (confirm("结束未保存轮？保留已有地图和数据。")) { forget(); act("mapping_abandon", {reason: "操作者结束未保存轮"}); } };
