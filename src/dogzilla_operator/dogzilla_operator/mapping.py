@@ -123,7 +123,8 @@ class MappingFlow:
         return bool(
             self.transfer
             and self.available
-            and not self.pending()
+            and not self._busy()
+            and not self.preparation()
             and active.get("phase") in ("finished_unsaved", "faulted", "unavailable")
             and task.get("state") == "failed"
             and task.get("round_id") == active.get("round_id")
@@ -310,6 +311,13 @@ class MappingFlow:
             interface=conn.interface,
             session=session.binding.copy(),
         )
+        if operation in ("finish_and_save", "retry_save"):
+            command, receipt = session.link.proof(parameters["stop_ref"]["command_id"])
+            record["stop_evidence"] = {
+                "command": command,
+                "receipt": receipt,
+                "observation": session.stop_record.copy(),
+            }
         with self.ledger:
             self.ledger.execute(
                 "INSERT INTO requests VALUES (?, ?, NULL)",
@@ -435,6 +443,7 @@ class MappingFlow:
             if self._busy() or not preparation or not live:
                 return {"ok": False, "reason": "SAVE_PREPARATION_REQUIRED"}
             command_id = data.get("command_id")
+            state = session.link.read()
             if (
                 not command_id
                 or command_id != preparation["command_id"]
@@ -443,7 +452,9 @@ class MappingFlow:
                 or preparation["instance_id"] != self.snapshot["instance_id"]
                 or command_id != session.stop_record.get("command_id")
                 or session.stop_record.get("observed_by") != conn.identity
-                or session.link.read().session != session.binding
+                or state.session != session.binding
+                or state.reporting == "A_REPORT_STALE"
+                or state.reason == "C_STATUS_STALE"
             ):
                 return {"ok": False, "reason": "MATCHED_STOP_REQUIRED"}
             command, receipt = session.link.proof(command_id)
