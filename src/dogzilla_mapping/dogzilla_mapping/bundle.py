@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -68,7 +69,12 @@ def read_native(native: Path) -> dict[str, int]:
 
 
 def build_bundle(
-    native: Path, directory: Path, *, round_id: str, task_id: str
+    native: Path,
+    directory: Path,
+    *,
+    round_id: str,
+    task_id: str,
+    stage: Callable[[str], None] = lambda _: None,
 ) -> dict[str, Any]:
     directory = directory.resolve()
     directory.mkdir()
@@ -97,6 +103,7 @@ def build_bundle(
         check=True,
         capture_output=True,
     )
+    stage("validation")
     dimensions = check_grid(directory, resolution)
     files = {
         name: digest(directory / name)

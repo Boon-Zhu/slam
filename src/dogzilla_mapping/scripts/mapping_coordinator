@@ -1,0 +1,3 @@
+#!/usr/bin/env python3
+from dogzilla_mapping.mapping_service import main
+main()
