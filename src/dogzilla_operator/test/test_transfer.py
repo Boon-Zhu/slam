@@ -5,6 +5,8 @@ import multiprocessing
 
 from dogzilla_operator.transfer import TransferCoordinator, serve_receiver
 
+TASK = "84225bb2-a05f-4ea5-b87d-79e68fba71d4"
+
 
 def test_partial_map(tmp_path):
     pc = tmp_path / "pc"
@@ -20,17 +22,23 @@ def test_partial_map(tmp_path):
         status = transfer.start(
             {
                 "active_round": {"round_id": round_id},
-                "task": {"round_id": round_id, "state": "failed"},
+                "task": {"round_id": round_id, "task_id": TASK, "state": "failed"},
                 "files": [
                     {
                         "round_id": round_id,
+                        "task_id": TASK,
                         "kind": "pbstream",
                         "state": "available",
                         "reference": str(source),
                         "size": 3,
                         "digest": hashlib.sha256(b"abc").hexdigest(),
                     },
-                    {"round_id": round_id, "kind": "pgm", "state": "missing"},
+                    {
+                        "round_id": round_id,
+                        "task_id": TASK,
+                        "kind": "pgm",
+                        "state": "missing",
+                    },
                 ],
             }
         )
@@ -61,10 +69,11 @@ def test_checksum_failure(tmp_path):
         status = transfer.start(
             {
                 "active_round": {"round_id": round_id},
-                "task": {"round_id": round_id, "state": "failed"},
+                "task": {"round_id": round_id, "task_id": TASK, "state": "failed"},
                 "files": [
                     {
                         "round_id": round_id,
+                        "task_id": TASK,
                         "kind": "pgm",
                         "state": "available",
                         "reference": str(source),
@@ -105,10 +114,11 @@ def test_interrupted_source(tmp_path):
         status = transfer.start(
             {
                 "active_round": {"round_id": round_id},
-                "task": {"round_id": round_id, "state": "failed"},
+                "task": {"round_id": round_id, "task_id": TASK, "state": "failed"},
                 "files": [
                     {
                         "round_id": round_id,
+                        "task_id": TASK,
                         "kind": "pgm",
                         "state": "available",
                         "reference": str(source),
@@ -138,6 +148,7 @@ def test_interrupted_source(tmp_path):
 
 def test_sealed_capture_with_and_without_map(tmp_path):
     import json
+    import sqlite3
     from dogzilla_device_capture.archive import seal_round, verify_export
 
     capture = tmp_path / "capture"
@@ -149,7 +160,9 @@ def test_sealed_capture_with_and_without_map(tmp_path):
     (source / "recording_config.json").write_text("{}")
     (source / "bag").mkdir()
     (source / "bag" / "metadata.yaml").write_text("mock fixture metadata")
-    (source / "bag" / "data.db3").write_bytes(b"fixture recording bytes")
+    with sqlite3.connect(source / "bag" / "data.db3") as db:
+        db.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, data BLOB)")
+        db.execute("INSERT INTO messages VALUES (1, ?)", (b"fixture recording bytes",))
     seal_round(source)
     map_source = tmp_path / "native"
     map_source.write_bytes(b"abc")
@@ -164,10 +177,11 @@ def test_sealed_capture_with_and_without_map(tmp_path):
         round_id = "b5c55eb9-0076-4468-aaa8-53db52496f87"
         snapshot = {
             "active_round": {"round_id": round_id, "input_reference": "sealed-01"},
-            "task": {"round_id": round_id, "state": "failed"},
+            "task": {"round_id": round_id, "task_id": TASK, "state": "failed"},
             "files": [
                 {
                     "round_id": round_id,
+                    "task_id": TASK,
                     "kind": "pbstream",
                     "state": "available",
                     "reference": str(map_source),

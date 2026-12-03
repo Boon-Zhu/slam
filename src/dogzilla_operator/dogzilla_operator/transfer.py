@@ -62,7 +62,7 @@ def _status(directory: Path, receipt: dict[str, Any]) -> None:
             if {f.get("capture_round_id") for f in capture} != {verified["round_id"]}:
                 raise ValueError("capture round mismatch")
             receipt["capture_verified"] = True
-        except (OSError, ValueError, RuntimeError, KeyError) as exc:
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
             receipt["capture_verified"] = False
             receipt["state"] = "partial"
             receipt["error"] = str(exc)
@@ -98,6 +98,7 @@ def serve_receiver(root: Path, port: int, ready: Any = None) -> None:
                 manifest = json.loads(line)
                 round_id = _uuid(manifest["round_id"])
                 transfer_id = _uuid(manifest["transfer_id"])
+                task_id = _uuid(manifest["task_id"])
                 files = manifest["files"]
                 names = [f["name"] for f in files]
                 if (
@@ -114,6 +115,8 @@ def serve_receiver(root: Path, port: int, ready: Any = None) -> None:
                 ):
                     raise ValueError("invalid file names")
                 for f in files:
+                    if f["round_id"] != round_id or f["task_id"] != task_id:
+                        raise ValueError("file round or task mismatch")
                     if f["state"] not in ("available", "missing", "damaged"):
                         raise ValueError("invalid state")
                     if f["state"] == "available" and (
@@ -246,6 +249,7 @@ class TransferCoordinator:
         round_data = snapshot.get("active_round") or {}
         round_id = _uuid(round_data["round_id"])
         task = snapshot.get("task") or {}
+        _uuid(task["task_id"])
         if task.get("round_id") != round_id or task.get("state") != "failed":
             raise ValueError("transfer requires definite failure of this round")
         if kinds is not None and (
@@ -315,7 +319,8 @@ class TransferCoordinator:
                     "state": f.get("state", "missing"),
                     "size": f.get("size"),
                     "digest": f.get("digest"),
-                    "task_id": f.get("task_id"),
+                    "task_id": identity["task_id"],
+                    "round_id": round_id,
                 }
                 if row["state"] == "available":
                     path = Path(f["reference"])
@@ -331,7 +336,7 @@ class TransferCoordinator:
             if include_capture:
                 try:
                     self._capture(snapshot, files, sources)
-                except (OSError, ValueError, RuntimeError, KeyError) as exc:
+                except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
                     files.append(
                         {
                             "name": "capture/manifest.json",
@@ -341,6 +346,8 @@ class TransferCoordinator:
                     )
             if not files:
                 raise ValueError("no selected evidence")
+            for row in files:
+                row.update(round_id=round_id, task_id=identity["task_id"])
             line = json.dumps({**identity, "files": files}).encode() + b"\n"
             length = len(line) + sum(
                 f["size"] for f in files if f["state"] == "available"
@@ -363,11 +370,12 @@ class TransferCoordinator:
             response = connection.getresponse()
             if response.status != 200:
                 raise ValueError(f"receiver rejected transfer: {response.status}")
-            result = json.loads(response.read())
+            result = self._receipt(response, identity)
         except (
             OSError,
             ValueError,
             KeyError,
+            TypeError,
             EOFError,
             http.client.HTTPException,
         ) as exc:
@@ -404,12 +412,28 @@ class TransferCoordinator:
             connection.request("GET", f"/receipt/{round_id}/{transfer_id}")
             response = connection.getresponse()
             if response.status == 200:
-                return json.loads(response.read())
-        except (OSError, ValueError, http.client.HTTPException):
+                return self._receipt(response, previous)
+        except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
             pass
         finally:
             connection.close()
         return previous
+
+    @staticmethod
+    def _receipt(
+        response: http.client.HTTPResponse, expected: dict[str, Any]
+    ) -> dict[str, Any]:
+        result = json.loads(response.read())
+        if (
+            not isinstance(result, dict)
+            or result.get("state") not in ("receiving", "complete", "partial")
+            or any(
+                result.get(key) != expected[key]
+                for key in ("round_id", "transfer_id", "task_id")
+            )
+        ):
+            raise ValueError("PC receipt identity or state mismatch")
+        return result
 
     def _capture(
         self,
