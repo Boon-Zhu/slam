@@ -5,6 +5,9 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, fields
 
+from rclpy.serialization import serialize_message
+from unique_identifier_msgs.msg import UUID
+
 from dogzilla_interfaces.msg import (
     AxisWrite,
     MotionAlert,
@@ -21,8 +24,6 @@ from dogzilla_interfaces.msg import (
     RadarHealth,
 )
 from dogzilla_interfaces.srv import OperatorEvent
-from rclpy.serialization import serialize_message
-from unique_identifier_msgs.msg import UUID
 
 from .clearance import Scan
 

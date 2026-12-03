@@ -245,6 +245,7 @@ class TransferCoordinator:
         snapshot: dict[str, Any],
         kinds: list[str] | None = None,
         include_capture: bool = False,
+        task_id: str | None = None,
     ) -> dict[str, Any]:
         round_data = snapshot.get("active_round") or {}
         round_id = _uuid(round_data["round_id"])
@@ -252,6 +253,12 @@ class TransferCoordinator:
         _uuid(task["task_id"])
         if task.get("round_id") != round_id or task.get("state") != "failed":
             raise ValueError("transfer requires definite failure of this round")
+        selected_task = _uuid(task_id) if task_id else task["task_id"]
+        if selected_task != task["task_id"] and not any(
+            f.get("round_id") == round_id and f.get("task_id") == selected_task
+            for f in snapshot.get("files", [])
+        ):
+            raise ValueError("selected task has no evidence in this round")
         if kinds is not None and (
             not isinstance(kinds, list)
             or any(k not in MAP_NAMES for k in kinds)
@@ -268,7 +275,7 @@ class TransferCoordinator:
             identity = {
                 "round_id": round_id,
                 "transfer_id": str(uuid.uuid4()),
-                "task_id": task.get("task_id"),
+                "task_id": selected_task,
                 "config_reference": round_data.get("config_reference"),
                 "config_digest": round_data.get("config_digest"),
                 "candidate_version": round_data.get("candidate_version"),

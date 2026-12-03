@@ -63,7 +63,7 @@ class MappingFlow:
     def _save_hold(self, session):
         session.holds.setdefault(
             "MAPPING_SAVE",
-            {"code": "MAPPING_SAVE", "alert_id": new_id(), "note": "保存结果待确认"},
+            {"code": "SAVING", "alert_id": new_id(), "note": "保存结果待确认"},
         )
 
     def _busy(self):
@@ -129,7 +129,12 @@ class MappingFlow:
         return bool(self.transfer and self.failure_options()["transfer_allowed"])
 
     def _snapshot(self, result: Record) -> bool:
-        if result.get("protocol_version") != 1 or not result.get("instance_id"):
+        if (
+            result.get("protocol_version") != 1
+            or not result.get("instance_id")
+            or not isinstance(result.get("status_revision"), int)
+            or result["status_revision"] < 0
+        ):
             return False
         identity = result["instance_id"]
         if identity in self.retired:
@@ -173,7 +178,7 @@ class MappingFlow:
         key = "MAPPING_FAULT:" + fault["fault_id"]
         if key not in session.holds:
             session.holds[key] = {
-                "code": "MAPPING_FAULT",
+                "code": "MAPPING_FAILED",
                 "alert_id": fault["fault_id"],
                 "note": fault["reason"],
             }
@@ -196,9 +201,12 @@ class MappingFlow:
                 and response.get("protocol_version") == 1
                 and response.get("instance_id") == self.snapshot["instance_id"]
                 and response.get("recovery_state") == "ready"
-                and response.get("status_revision", -1)
-                == self.snapshot["status_revision"]
+                and isinstance(response.get("status_revision"), int)
+                and 0 <= response["status_revision"] <= self.snapshot["status_revision"]
             ):
+                if response.get("reason_code") == "NOT_FOUND":
+                    self._reconcile_missing(session, pending, response)
+                    continue
                 request = response.get("request")
                 task = response.get("task") or {}
                 is_save = pending["operation"] in ("finish_and_save", "retry_save")
@@ -248,16 +256,7 @@ class MappingFlow:
                 active["round_id"],
                 active.get("reason_code") or "MAPPING_UNAVAILABLE",
             )
-        if (
-            runtime
-            and runtime != self.runtime_fault
-            and not any(
-                f["round_id"] == runtime[0]
-                and f["source"] == "runtime"
-                and f["reason"] == runtime[1]
-                for f in self.faults()
-            )
-        ):
+        if runtime and runtime != self.runtime_fault:
             self._fault(session, runtime[0], "runtime", runtime[1])
         self.runtime_fault = runtime
         capture_fault = None
@@ -273,11 +272,11 @@ class MappingFlow:
         if self._busy():
             if "MAPPING_RECONCILE" not in session.holds:
                 session.holds["MAPPING_RECONCILE"] = {
-                    "code": "MAPPING_RECONCILE",
+                    "code": "SAVING",
                     "alert_id": new_id(),
                     "note": "等待建图请求同步",
                 }
-                if session.binding and not self.preparation():
+                if session.binding and "MAPPING_SAVE" not in session.holds:
                     session._stop(session.binding["owner_id"])
         else:
             session.holds.pop("MAPPING_RECONCILE", None)
@@ -300,6 +299,90 @@ class MappingFlow:
             if fault["acknowledgement"] is None:
                 self._install_fault(session, fault)
 
+    def _reconcile_missing(self, session, pending, response):
+        # Negative results must be from the current authoritative revision.
+        # An older positive durable disposition is useful, an older absence isn't.
+        if (
+            response.get("status_revision") != self.snapshot["status_revision"]
+            or not pending.get("ledger_id")
+            or pending["ledger_id"] != response.get("ledger_id")
+            or pending["ledger_id"] != self.snapshot.get("ledger_id")
+        ):
+            return
+        if pending["expected_instance_id"] != response["instance_id"]:
+            # B's ready state with the same persistent store identity implies
+            # its exclusive owner lock has fenced the replaced executor.
+            with self.ledger:
+                self.ledger.execute(
+                    "UPDATE requests SET result=? WHERE id=?",
+                    (
+                        json.dumps(
+                            {
+                                "disposition": "not_accepted",
+                                "reason_code": "REPLACED_INSTANCE_NOT_FOUND",
+                            }
+                        ),
+                        pending["request_id"],
+                    ),
+                )
+            return
+        if (
+            pending["session"] != session.binding
+            or session.needs_rebind
+            or session.candidate
+            or not any(
+                c.identity == pending["requester"] for c in session.clients.values()
+            )
+            or session.operation != NIL
+        ):
+            return
+        state = session.link.read()
+        if (
+            state.session != session.binding
+            or state.reporting == "A_REPORT_STALE"
+            or state.reason == "C_STATUS_STALE"
+        ):
+            return
+        operation = pending["operation"]
+        active = self.snapshot.get("active_round") or {}
+        if operation == "start_round":
+            if active or not self.capture_reference(
+                pending["parameters"]["input_reference"]
+            ):
+                return
+        elif active.get("round_id") != pending["round_id"]:
+            return
+        if operation in ("finish_and_save", "retry_save"):
+            stop = pending["parameters"]["stop_ref"]
+            command_id = stop["command_id"]
+            command, receipt = session.link.proof(command_id)
+            if (
+                "MAPPING_SAVE" not in session.holds
+                or session.stop_record.get("command_id") != command_id
+                or session.stop_record.get("observed_by") != pending["requester"]
+                or not written_stop(session.binding, command_id, command, receipt)
+                or receipt.get("event_id") != stop["receipt_reference"]
+            ):
+                return
+        if operation in ("start_round", "abandon_round") and any(
+            f["acknowledgement"] is None for f in self.faults()
+        ):
+            return
+        payload = {
+            key: pending[key]
+            for key in (
+                "protocol_version",
+                "request_id",
+                "expected_instance_id",
+                "round_id",
+                "parameters",
+            )
+        }
+        try:
+            self.link.send(operation, payload)
+        except (OSError, RuntimeError):
+            pass
+
     def submit(self, session, conn, operation, round_id, parameters):
         if not self.available or not self.snapshot:
             return {"ok": False, "reason": "MAPPING_NOT_READY"}
@@ -318,6 +401,7 @@ class MappingFlow:
             requester=conn.identity,
             interface=conn.interface,
             session=session.binding.copy(),
+            ledger_id=self.snapshot.get("ledger_id"),
         )
         if operation in ("finish_and_save", "retry_save"):
             command, receipt = session.link.proof(parameters["stop_ref"]["command_id"])
@@ -413,11 +497,14 @@ class MappingFlow:
         if action == "mapping_transfer":
             if not self.transfer_allowed() or not self.transfer or not self.snapshot:
                 return {"ok": False, "reason": "FAILED_ROUND_AND_RECEIVER_REQUIRED"}
-            if set(data) - {"kinds", "include_capture"}:
+            if set(data) - {"kinds", "include_capture", "task_id"}:
                 return {"ok": False, "reason": "INVALID_TRANSFER_SELECTION"}
             try:
                 receipt = self.transfer.start(
-                    self.snapshot, data.get("kinds"), data.get("include_capture", False)
+                    self.snapshot,
+                    data.get("kinds"),
+                    data.get("include_capture", False),
+                    **({"task_id": data["task_id"]} if data.get("task_id") else {}),
                 )
             except (ValueError, KeyError, TypeError) as exc:
                 return {"ok": False, "reason": "TRANSFER_REJECTED", "detail": str(exc)}
@@ -509,6 +596,12 @@ class MappingFlow:
                 round_id,
                 parameters,
             )
+        if (
+            action in ("mapping_start", "mapping_abandon")
+            and not self.available
+            and not self.pending()
+        ):
+            return {"ok": False, "reason": "MAPPING_NOT_READY"}
         if action in ("mapping_start", "mapping_abandon") and (
             self._busy() or self.preparation()
         ):

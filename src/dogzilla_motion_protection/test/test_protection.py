@@ -4,6 +4,10 @@ import math
 import uuid
 
 import pytest
+from dogzilla_motion_protection.clearance import Scan
+from dogzilla_motion_protection.protection import Protection, Settings
+from unique_identifier_msgs.msg import UUID
+
 from dogzilla_interfaces.msg import (
     AxisWrite,
     MotionCapabilities,
@@ -17,9 +21,6 @@ from dogzilla_interfaces.msg import (
     RadarHealth,
 )
 from dogzilla_interfaces.srv import OperatorEvent
-from dogzilla_motion_protection.clearance import Scan
-from dogzilla_motion_protection.protection import Protection, Settings
-from unique_identifier_msgs.msg import UUID
 
 
 def uid():

@@ -41,10 +41,19 @@ function paint() {
     "剩余重试：" + options.retries_remaining + " 次　" +
     (options.reason || "") + (options.move_allowed ? "　可重新操作挪动机器人（须满足运动保护）" : "") +
     (options.transfer_allowed ? "　可传输数据到电脑" : "");
+  $("mapping-prepare-save").textContent = preparation ? "重新全停并准备保存" : "结束并准备保存";
   $("mapping-commit-save").disabled = !owner || Boolean(pending) ||
     !preparation || preparation.command_id !== status.stop?.command_id ||
+    preparation.instance_id !== mapping?.snapshot?.instance_id ||
     !status.stop?.written || status.stop?.observed_by !== status.connection;
   $("mapping-start").disabled = !owner || !mapping?.available || Boolean(live || pending || preparation);
+  const select = $("transfer-task");
+  const selection = select.value;
+  const tasks = [...new Set((mapping?.snapshot?.files || [])
+    .filter(f => f.round_id === active?.round_id).map(f => f.task_id))];
+  select.replaceChildren(new Option("最近保存尝试", ""));
+  for (const id of tasks) select.append(new Option(id, id));
+  if (tasks.includes(selection)) select.value = selection;
   $("mapping-transfer").disabled = !owner || !mapping?.transfer_allowed || transfer?.state === "sending";
   $("mapping-fault").disabled = !owner || !live;
   $("mapping-abandon").disabled = !owner || !live || Boolean(pending || preparation);
@@ -122,7 +131,8 @@ async function act(action, data = {}) {
 }
 $("mapping-transfer").onclick = () => act("mapping_transfer", {
   kinds: [...document.querySelectorAll("[data-map-kind]:checked")].map(k => k.dataset.mapKind),
-  include_capture: $("transfer-capture").checked
+  include_capture: $("transfer-capture").checked,
+  task_id: $("transfer-task").value || null
 });
 $("mapping-prepare-save").onclick = () => { forget(); act("mapping_prepare_save"); };
 $("mapping-retry").onclick = () => { forget(); act("mapping_prepare_save", {retry_of: status.mapping.snapshot.task.task_id}); };

@@ -207,3 +207,124 @@ def test_save_requires_current_stop_and_retains_hold_until_terminal(tmp_path):
         server.shutdown()
         worker.join()
         server.server_close()
+
+
+def test_replaced_instance_not_found_requires_original_store(tmp_path):
+    from dogzilla_mapping.protocol import MappingProtocol
+
+    class DroppedLink:
+        def __init__(self, protocol):
+            self.protocol = protocol
+
+        def read(self):
+            return self.protocol.query()
+
+        def query(self, request_id):
+            return self.protocol.query(request_id=request_id)
+
+        def send(self, operation, payload):
+            # Transport accepted the request but never delivered it.
+            return True
+
+    root = tmp_path / "b"
+    b = MappingProtocol(root, lambda _: None, config_digest="fixture")
+    peer = DroppedLink(b)
+    capture = tmp_path / "capture"
+    directory = capture / "round-1"
+    directory.mkdir(parents=True)
+    (directory / "bag").mkdir()
+    (directory / "round.json").write_text(
+        json.dumps(
+            {
+                "round_id": "round-1",
+                "mode": "formal_observer",
+                "state": "recording_requested",
+                "pid": 123,
+            }
+        )
+    )
+    (directory / "recording_config.json").write_text(
+        json.dumps({"formal_observer": True})
+    )
+    (directory / "recorder_health.json").write_text(
+        json.dumps(
+            {
+                "pid": 123,
+                "closed": False,
+                "updated_mono": monotonic(),
+                "sources": {"/scan": {"count": 10, "ready": True}},
+            }
+        )
+    )
+    flow = MappingFlow(peer, tmp_path / "mapping.db", capture)
+    session = OperatorSession(
+        SimulatedProtection(), monotonic_ns, 500, 500, 1, mapping=flow
+    )
+    token = session.call("connect", "", {"interface": "cli"})["token"]
+
+    def call(action, **data):
+        return session.call(action, token, data)
+
+    try:
+        call("claim")
+        assert call("mapping_start", capture_round="round-1")["ok"]
+        assert call("status")["mapping"]["pending"]
+        old_id = b.instance_id
+        b.__exit__()
+        with MappingProtocol(
+            tmp_path / "other", lambda _: None, config_digest="fixture"
+        ) as other:
+            peer.protocol = other
+            assert call("status")["mapping"]["pending"]
+            assert not call("status")["ready"]
+        with MappingProtocol(
+            root, lambda _: None, config_digest="fixture"
+        ) as restarted:
+            assert restarted.instance_id != old_id
+            peer.protocol = restarted
+            status = call("status")["mapping"]
+            assert not status["pending"]
+            assert (
+                status["requests"][0]["result"]["reason_code"]
+                == "REPLACED_INSTANCE_NOT_FOUND"
+            )
+    finally:
+        flow.ledger.close()
+        flow.lease.close()
+
+
+def test_persistent_preparation_requires_explicit_new_stop_after_d_restart(tmp_path):
+    peer = MappingPeer()
+    peer.snapshot["active_round"] = {"round_id": new_id(), "phase": "finished_unsaved"}
+
+    def new_session():
+        flow = MappingFlow(peer, tmp_path / "d.db", tmp_path)
+        session = OperatorSession(
+            SimulatedProtection(), monotonic_ns, 500, 500, 1, mapping=flow
+        )
+        token = session.call("connect", "", {"interface": "cli"})["token"]
+        session.call("claim", token, {})
+        return flow, lambda action, **data: session.call(action, token, data)
+
+    flow, call = new_session()
+    assert call("mapping_prepare_save")["ok"]
+    old_command = call("status")["stop"]["command_id"]
+    assert call("settled", command_id=old_command)["ok"]
+    flow.ledger.close()
+    flow.lease.close()
+    flow, call = new_session()
+    try:
+        assert not call("status")["ready"]
+        assert (
+            call("status")["mapping"]["save_preparation"]["command_id"] == old_command
+        )
+        assert not call("mapping_commit_save", command_id=old_command)["ok"]
+        assert call("mapping_prepare_save")["ok"]
+        new_command = call("status")["stop"]["command_id"]
+        assert new_command != old_command
+        assert not call("mapping_commit_save", command_id=new_command)["ok"]
+        assert call("settled", command_id=new_command)["ok"]
+        assert call("mapping_commit_save", command_id=new_command)["ok"]
+    finally:
+        flow.ledger.close()
+        flow.lease.close()

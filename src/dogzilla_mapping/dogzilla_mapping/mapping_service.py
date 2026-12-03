@@ -8,6 +8,7 @@ from uuid import UUID
 
 import rclpy
 from ament_index_python.packages import get_package_share_directory
+from rclpy.clock import Clock, ClockType
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
@@ -77,7 +78,11 @@ class MappingService(Node):
                 MappingMutation, "mapping/" + operation, self.callback(operation)
             )
         self.create_service(MappingQuery, "mapping/query_state", self.query)
-        self.create_timer(min(0.2, self.input_timeout / 4), self.protocol.monitor)
+        self.create_timer(
+            min(0.2, self.input_timeout / 4),
+            self.protocol.monitor,
+            clock=Clock(clock_type=ClockType.STEADY_TIME),
+        )
 
     def scan(self, msg):
         stamp = Time.from_msg(msg.header.stamp)

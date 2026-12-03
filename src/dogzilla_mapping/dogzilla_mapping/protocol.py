@@ -13,7 +13,7 @@ from dogzilla_mapping.bundle import build_bundle, digest
 from dogzilla_mapping.save_tasks import OutcomeUnknown, SaveTasks
 
 
-def canonical(value: Any) -> bool:
+def canonical_uuid(value: Any) -> bool:
     try:
         return (
             isinstance(value, str)
@@ -41,7 +41,7 @@ class MappingProtocol:
         self.factory = worker_factory
         self.config_digest = config_digest
         self.input_fault = input_fault
-        self.file_cache = {}
+        self.file_cache: dict[Path, tuple[tuple[int, ...], str]] = {}
         self.candidate_version = candidate_version
         self.worker = None
         self.guard = threading.RLock()
@@ -49,6 +49,8 @@ class MappingProtocol:
         self.store = None
         self.diagnostic = None
         self.revision = 0
+        self.authority_signature = None
+        self.ledger_id = None
         try:
             self.store = SaveTasks(
                 self.root,
@@ -59,6 +61,15 @@ class MappingProtocol:
             )
             self.instance_id = self.store.instance_id
             with self.store.transaction() as db:
+                db.execute("""CREATE TABLE IF NOT EXISTS protocol_identity(
+                    id INTEGER PRIMARY KEY CHECK(id=1), ledger_id TEXT NOT NULL)""")
+                db.execute(
+                    "INSERT OR IGNORE INTO protocol_identity VALUES(1,?)",
+                    (str(uuid4()),),
+                )
+                self.ledger_id = db.execute(
+                    "SELECT ledger_id FROM protocol_identity"
+                ).fetchone()[0]
                 db.execute("""CREATE TABLE IF NOT EXISTS requests(
                     request_id TEXT PRIMARY KEY, payload TEXT NOT NULL,
                     operation TEXT NOT NULL, round_id TEXT NOT NULL,
@@ -241,22 +252,22 @@ class MappingProtocol:
         if not row:
             return None
         assert self.store
-        Task = self.store._task(row)
+        task = self.store._task(row)
         used = db.execute(
             "SELECT count(*) FROM tasks WHERE round_id=? AND retry_of IS NOT NULL",
             (row["round_id"],),
         ).fetchone()[0]
-        retryable = bool(Task["retryable"]) and used < 2
+        retryable = bool(task["retryable"]) and used < 2
         return {
             "request_id": row["request_id"],
             "task_id": row["task_id"],
             "round_id": row["round_id"],
             "accepted_instance_id": row["accepted_instance"],
             "retry_of": row["retry_of"],
-            "state": Task["state"],
+            "state": task["state"],
             "phase": row["phase"],
-            "reason_code": Task["reason"],
-            "detail": Task["reason"],
+            "reason_code": task["reason"],
+            "detail": task["reason"],
             "retryable": retryable,
             "not_retryable_reason": None
             if retryable
@@ -298,6 +309,7 @@ class MappingProtocol:
         result = {
             "protocol_version": 1,
             "instance_id": self.instance_id,
+            "ledger_id": self.ledger_id,
             "recovery_state": "ready",
             "active_round": None,
             "task": None,
@@ -306,6 +318,7 @@ class MappingProtocol:
             "request": None,
             "reason_code": None,
         }
+        signature = None
         if self.store is None:
             result.update(
                 recovery_state="unknown",
@@ -317,6 +330,14 @@ class MappingProtocol:
                 with self.store.transaction() as db:
                     state = db.execute("SELECT * FROM state").fetchone()
                     active = state["active_round"]
+                    # Compute selector-independent health under the same ledger
+                    # transaction. Historical file health is also public state.
+                    tasks = db.execute("SELECT * FROM tasks ORDER BY rowid").fetchall()
+                    task_views = {
+                        item["task_id"]: self._task(db, item) for item in tasks
+                    }
+                    file_views = {item["task_id"]: self._files(item) for item in tasks}
+                    signature = (state["revision"], task_views, file_views)
                     if request_id:
                         request = db.execute(
                             "SELECT * FROM requests WHERE request_id=?", (request_id,)
@@ -359,7 +380,7 @@ class MappingProtocol:
                         row = db.execute(
                             "SELECT * FROM tasks ORDER BY rowid DESC LIMIT 1"
                         ).fetchone()
-                    result["task"] = self._task(db, row)
+                    result["task"] = task_views[row["task_id"]] if row else None
                     if row and not result["request"] and (request_id or task_id):
                         result["request"] = self._disposition(
                             row["request_id"],
@@ -382,7 +403,7 @@ class MappingProtocol:
                         ).fetchone()[0]
                         phase = meta["phase"] if meta else "unavailable"
                         reason = meta["reason_code"] if meta else "OWNER_RESTARTED"
-                        latest_task = self._task(db, latest)
+                        latest_task = task_views[latest["task_id"]] if latest else None
                         if latest_task:
                             state_name = latest_task["state"]
                             if state_name in ("accepted", "running", "unknown"):
@@ -421,15 +442,15 @@ class MappingProtocol:
                         for item in db.execute(
                             "SELECT * FROM tasks WHERE round_id=?", (active,)
                         ):
-                            result["files"].extend(self._files(item))
+                            result["files"].extend(file_views[item["task_id"]])
                     if row and (not active or row["round_id"] != active):
-                        result["files"].extend(self._files(row))
+                        result["files"].extend(file_views[row["task_id"]])
                     current = self.store._current(db)
                     if current:
                         committed = db.execute(
                             "SELECT * FROM tasks WHERE task_id=?", (current["task_id"],)
                         ).fetchone()
-                        entries = self._files(committed)
+                        entries = file_views[committed["task_id"]]
                         available = len(entries) == 4 and all(
                             e["state"] == "available" for e in entries
                         )
@@ -471,8 +492,17 @@ class MappingProtocol:
             result["reason_code"] = "UNSUPPORTED_VERSION"
         if request_id and task_id:
             result["reason_code"] = "INVALID_SELECTOR"
-        # Snapshot serial includes health changes not written to the ledger.
-        self.revision += 1
+        # Selectors and invalid query arguments cannot advance authority.
+        signature = (
+            signature,
+            result["recovery_state"],
+            result["active_round"],
+            result["current"],
+            result.get("detail"),
+        )
+        if signature != self.authority_signature:
+            self.revision += 1
+            self.authority_signature = signature
         result["status_revision"] = self.revision
         return result
 
@@ -508,7 +538,7 @@ class MappingProtocol:
         if not self.store:
             response.update(disposition="unavailable", reason_code="RECOVERY_PENDING")
             return finish()
-        if not canonical(request_id) or not canonical(round_id):
+        if not canonical_uuid(request_id) or not canonical_uuid(round_id):
             response["reason_code"] = "INVALID_ID"
             return finish()
         # New instance never executes a request addressed to a replaced owner.
@@ -611,7 +641,7 @@ class MappingProtocol:
                             not isinstance(stop, dict)
                             or stop.get("round_id") != round_id
                             or not all(
-                                canonical(stop.get(k))
+                                canonical_uuid(stop.get(k))
                                 for k in ("motion_session_id", "command_id")
                             )
                             or not all(

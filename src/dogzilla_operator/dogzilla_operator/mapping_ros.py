@@ -22,7 +22,9 @@ class RosMapping:
         }
         self.reader = node.create_client(MappingQuery, "mapping/query_state")
         self.status_ns = status_ms * 1000000
-        self.retry_ns = retry_ms * 1000000
+        # Read freshness and mutating-service retry cadence are independent.
+        # Refresh before the current read expires even when bind retry is slow.
+        self.retry_ns = min(retry_ms * 1000000, self.status_ns // 2)
         self.readers = {}
         self.results = {}
         self.writes = {}
@@ -59,11 +61,8 @@ class RosMapping:
     def read(self):
         for key, (client, future, at) in list(self.writes.items()):
             if future.done():
-                try:
-                    result = json.loads(future.result().result_json)
-                    self.results[key] = (result, at)
-                except (ValueError, RuntimeError, AttributeError):
-                    pass
+                # Mutation replies can be stale or conflict dispositions; D
+                # reconciles only independent durable request queries.
                 del self.writes[key]
             elif monotonic_ns() - at >= self.status_ns:
                 client.remove_pending_request(future)
@@ -82,6 +81,9 @@ class RosMapping:
         return self._query(request_id)
 
     def send(self, operation, payload):
+        key = payload["request_id"]
+        if key in self.writes:
+            return True
         client = self.clients[operation]
         if not client.service_is_ready():
             return False
@@ -90,7 +92,8 @@ class RosMapping:
         for field in ("request_id", "expected_instance_id", "round_id"):
             getattr(request, field).uuid = list(UUID(payload[field]).bytes)
         request.parameters_json = json.dumps(payload["parameters"], sort_keys=True)
-        self.writes[payload["request_id"]] = (
+        self.results.pop(key, None)
+        self.writes[key] = (
             client,
             client.call_async(request),
             monotonic_ns(),

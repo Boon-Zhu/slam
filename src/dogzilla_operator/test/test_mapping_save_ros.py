@@ -172,3 +172,134 @@ def test_ros_save_unknown_survives_d_restart_and_b_instance_change(tmp_path):
         operator.destroy_node()
         peer.destroy_node()
         rclpy.shutdown()
+
+
+def test_real_protocol_over_ros_reconciles_lost_save(tmp_path):
+    """Real B ledger and service codec; controlled worker and ROS response loss."""
+    from types import SimpleNamespace
+
+    rclpy = pytest.importorskip("rclpy")
+    from dogzilla_mapping.mapping_service import MappingService
+    from dogzilla_mapping.protocol import MappingProtocol
+    from dogzilla_operator.mapping_ros import RosMapping
+    from rclpy.executors import SingleThreadedExecutor
+
+    from dogzilla_interfaces.srv import MappingMutation, MappingQuery
+
+    class Worker:
+        def __init__(self, round_id):
+            self.round_id = round_id
+
+        def close(self):
+            pass
+
+        def write_source(self, round_id):
+            raise OSError("fixture export unavailable")
+
+        def can_retry(self, round_id):
+            return round_id == self.round_id
+
+    rclpy.init(args=[])
+    ns = "/real_save_" + uuid4().hex
+    peer = rclpy.create_node("mapping_service", namespace=ns)
+    operator = rclpy.create_node("operator", namespace=ns)
+    executor = SingleThreadedExecutor()
+    executor.add_node(operator)
+    executor.add_node(peer)
+    root = tmp_path / "b"
+    b = MappingProtocol(root, Worker, config_digest="fixture")
+    adapter = SimpleNamespace(protocol=b)
+    capture = tmp_path / "capture"
+    record = capture / "capture-round"
+    record.mkdir(parents=True)
+    (record / "bag").mkdir()
+    (record / "round.json").write_text(
+        json.dumps(
+            {
+                "round_id": "capture-round",
+                "mode": "formal_observer",
+                "state": "recording_requested",
+                "pid": 123,
+            }
+        )
+    )
+    (record / "recording_config.json").write_text(json.dumps({"formal_observer": True}))
+    (record / "recorder_health.json").write_text(
+        json.dumps(
+            {
+                "pid": 123,
+                "closed": False,
+                "updated_mono": monotonic(),
+                "sources": {"/scan": {"count": 10, "ready": True}},
+            }
+        )
+    )
+    sent = []
+
+    peer.create_service(
+        MappingQuery,
+        "mapping/query_state",
+        lambda request, reply: MappingService.query(adapter, request, reply),
+    )
+    for operation in ("start_round", "finish_and_save", "retry_save", "abandon_round"):
+        handler = MappingService.callback(adapter, operation)
+        if operation != "finish_and_save":
+            peer.create_service(MappingMutation, "mapping/" + operation, handler)
+            continue
+
+        def save(request, response, handler=handler):
+            sent.append((bytes(request.request_id.uuid), request.parameters_json))
+            if len(sent) == 1:
+                # Request did not reach B's ledger; a query may report NOT_FOUND.
+                return response
+            return handler(request, response)
+
+        peer.create_service(MappingMutation, "mapping/" + operation, save)
+    worker = Thread(target=executor.spin)
+    worker.start()
+    flow = MappingFlow(RosMapping(operator, 400, 500), tmp_path / "d.db", capture)
+    session = OperatorSession(
+        SimulatedProtection(), monotonic_ns, 500, 500, 1, mapping=flow
+    )
+    try:
+        conn = session.call("connect", "", {"interface": "cli"})
+        token = conn["token"]
+
+        def call(action, **data):
+            return session.call(action, token, data)
+
+        eventually(lambda: call("status")["mapping"]["available"])
+        call("claim")
+        assert call("mapping_start", capture_round="capture-round")["ok"]
+        eventually(
+            lambda: (
+                (call("status")["mapping"]["snapshot"]["active_round"] or {}).get(
+                    "phase"
+                )
+                == "mapping"
+                and not call("status")["mapping"]["pending"]
+            )
+        )
+        assert call("mapping_prepare_save")["ok"]
+        command = call("status")["stop"]["command_id"]
+        assert call("settled", command_id=command)["ok"]
+        assert call("mapping_commit_save", command_id=command)["ok"]
+        eventually(lambda: bool(sent))
+        assert not call("status")["ready"]
+        eventually(lambda: call("status") and len(sent) >= 2)
+        assert sent[0] == sent[1]
+        eventually(lambda: not call("status")["mapping"]["pending"])
+        status = call("status")["mapping"]
+        assert status["snapshot"]["task"]["state"] == "failed"
+        assert status["snapshot"]["active_round"]["retries_remaining"] == 2
+        assert status["requests"][-1]["result"]["task"]["state"] == "failed"
+        assert status["save_failure"]["retry_allowed"]
+    finally:
+        executor.shutdown()
+        worker.join()
+        operator.destroy_node()
+        peer.destroy_node()
+        b.__exit__()
+        flow.ledger.close()
+        flow.lease.close()
+        rclpy.shutdown()

@@ -16,10 +16,11 @@ except ModuleNotFoundError as exc:
     pytest.skip("Run the installed motion chain in ROS Humble", allow_module_level=True)
 
 from ament_index_python.packages import get_package_prefix
-from dogzilla_interfaces.msg import MotionReceipt
 from dogzilla_operator.link import NIL
 from dogzilla_operator.operator_cli import OperatorClient
 from motion_chain_fixture import DEVICE, Chain, until
+
+from dogzilla_interfaces.msg import MotionReceipt
 
 
 @pytest.fixture

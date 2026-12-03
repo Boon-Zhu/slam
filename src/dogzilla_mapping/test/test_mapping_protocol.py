@@ -165,7 +165,11 @@ def test_known_history_survives_damage_and_missing_ledger_is_diagnostic(tmp_path
         )
         state = wait(b, request, lambda s: s["task"]["state"] == "succeeded")
         task = state["task"]["task_id"]
-    (tmp_path / "bundles" / task / "map.pgm").write_text("damaged")
+        before = b.query()
+        (tmp_path / "bundles" / task / "map.pgm").write_text("damaged")
+        after = b.query(task_id=task)
+        assert after["status_revision"] > before["status_revision"]
+        assert b.query()["status_revision"] == after["status_revision"]
     with MappingProtocol(tmp_path, Worker, config_digest="fixture") as b:
         state = b.query(task_id=task)
         assert state["task"]["state"] == "succeeded"
@@ -216,3 +220,16 @@ def test_runtime_input_fault_stays_latched_until_explicit_round_retirement(tmp_p
             )["request"]["disposition"]
             == "executed"
         )
+
+
+def test_query_revision_is_shared_and_changes_only_with_authority(tmp_path):
+    with MappingProtocol(tmp_path, lambda _: None, config_digest="fixture") as b:
+        first = b.query()
+        assert b.query(request_id=uid())["status_revision"] == first["status_revision"]
+        request = uid()
+        b.mutate("abandon_round", 1, request, b.instance_id, uid(), {"reason": "test"})
+        after = b.query()
+        assert after["status_revision"] > first["status_revision"]
+        selected = b.query(request_id=request)
+        assert selected["status_revision"] == after["status_revision"]
+        assert selected["request"]["disposition"] == "rejected"

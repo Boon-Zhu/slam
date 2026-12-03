@@ -12,6 +12,13 @@ from uuid import uuid4
 
 import rclpy
 from ament_index_python.packages import get_package_prefix
+from dogzilla_operator.operator_cli import OperatorClient
+from geometry_msgs.msg import TransformStamped
+from rclpy.executors import SingleThreadedExecutor
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from sensor_msgs.msg import LaserScan
+from tf2_ros import StaticTransformBroadcaster
+
 from dogzilla_interfaces.msg import (
     MotionCapabilities,
     MotionChallenge,
@@ -19,12 +26,6 @@ from dogzilla_interfaces.msg import (
     MotionReceipt,
     OperationInput,
 )
-from dogzilla_operator.operator_cli import OperatorClient
-from geometry_msgs.msg import TransformStamped
-from rclpy.executors import SingleThreadedExecutor
-from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-from sensor_msgs.msg import LaserScan
-from tf2_ros import StaticTransformBroadcaster
 
 
 def until(check, timeout=6):

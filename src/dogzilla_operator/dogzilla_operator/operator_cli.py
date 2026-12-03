@@ -119,6 +119,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     maps.add_argument("--capture-only", action="store_true")
     transfer.add_argument("--include-capture", action="store_true")
+    transfer.add_argument("--task-id", help="选择同轮指定保存尝试；默认最近尝试")
     sub.add_parser("mapping_prepare_save").add_argument("--retry-of")
     sub.add_parser("mapping_commit_save").add_argument("command_id")
     sub.add_parser("mapping_start").add_argument("capture_round")
@@ -168,6 +169,7 @@ def main(argv: list[str] | None = None) -> int:
                     "mapping_transfer",
                     kinds=[] if args.capture_only else args.kinds,
                     include_capture=args.capture_only or args.include_capture,
+                    task_id=args.task_id,
                 )
             elif args.action == "confirm_radar":
                 state = client.call("status")

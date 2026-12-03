@@ -209,10 +209,10 @@ def test_two_retries_then_move_and_transfer_from_shared_entries(tmp_path):
                 status = owner.call("status")
                 assert not status["ready"]
                 assert any(
-                    hold["code"] == "MAPPING_FAULT" for hold in status["active_holds"]
+                    hold["code"] == "MAPPING_FAILED" for hold in status["active_holds"]
                 )
                 assert not any(
-                    hold["code"] == "MAPPING_SAVE" for hold in status["active_holds"]
+                    hold["code"] == "SAVING" for hold in status["active_holds"]
                 )
                 assert owner.call("mapping_ack_fault", fault_id=fault_id)["ok"]
         assert len({ref["command_id"] for ref in peer.stop_refs}) == 2

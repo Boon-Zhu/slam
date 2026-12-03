@@ -6,6 +6,10 @@ from time import monotonic_ns
 from typing import Any
 from uuid import UUID
 
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from rosidl_runtime_py.set_message import set_message_fields
+
 from dogzilla_interfaces.msg import (
     MotionCapabilities,
     MotionChallenge,
@@ -16,9 +20,6 @@ from dogzilla_interfaces.msg import (
     RadarHealth,
 )
 from dogzilla_interfaces.srv import BindMotionSession, OperatorEvent
-from rclpy.node import Node
-from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-from rosidl_runtime_py.set_message import set_message_fields
 
 from .link import NIL, LinkState, Record, operator_stop_id
 from .session import OperatorSession

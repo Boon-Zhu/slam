@@ -140,7 +140,6 @@ def main(argv: list[str] | None = None) -> None:
                 parser.error("mapping ledger and capture root must both be supplied")
             from .mapping import MappingFlow
             from .mapping_ros import RosMapping
-
             from .transfer import TransferCoordinator
 
             transfer = (

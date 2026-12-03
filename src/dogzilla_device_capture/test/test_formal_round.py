@@ -85,9 +85,10 @@ def test_formal_round_observes_existing_sources_and_seals_without_motion_owner(
             pytest.fail("synthetic scan never written")
         from uuid import uuid4
 
+        from unique_identifier_msgs.msg import UUID
+
         from dogzilla_capture_interfaces.msg import CaptureEvent, Feedback, SerialChunk
         from dogzilla_interfaces.msg import AxisWrite, MotionCommand, MotionReceipt
-        from unique_identifier_msgs.msg import UUID
 
         # A sensor evidence publisher starts after discovery. Its fixed subscription
         # must already exist; no legacy control service is provided.

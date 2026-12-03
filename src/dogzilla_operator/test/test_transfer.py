@@ -149,6 +149,7 @@ def test_interrupted_source(tmp_path):
 def test_sealed_capture_with_and_without_map(tmp_path):
     import json
     import sqlite3
+
     from dogzilla_device_capture.archive import seal_round, verify_export
 
     capture = tmp_path / "capture"
@@ -344,3 +345,44 @@ def test_failure_round_transfer_through_both_entries(tmp_path, capsys):
         server.server_close()
         receiver.terminate()
         receiver.join(5)
+
+
+def test_select_earlier_attempt_preserves_source_identity(tmp_path):
+    source = tmp_path / "earlier.pgm"
+    source.write_bytes(b"earlier")
+    parent, child = multiprocessing.Pipe()
+    process = multiprocessing.Process(
+        target=serve_receiver, args=(tmp_path / "pc", 0, child)
+    )
+    process.start()
+    try:
+        assert parent.poll(5)
+        transfer = TransferCoordinator(parent.recv())
+        round_id = "b5c55eb9-0076-4468-aaa8-53db52496f87"
+        old = "9b1bb263-68ac-4687-99cb-e2f587b73d14"
+        snapshot = {
+            "active_round": {"round_id": round_id},
+            "task": {"round_id": round_id, "task_id": TASK, "state": "failed"},
+            "files": [
+                {
+                    "round_id": round_id,
+                    "task_id": old,
+                    "kind": "pgm",
+                    "state": "available",
+                    "reference": str(source),
+                    "size": 7,
+                    "digest": hashlib.sha256(b"earlier").hexdigest(),
+                }
+            ],
+        }
+        status = transfer.start(snapshot, ["pgm"], task_id=old)
+        receipt = transfer.wait(5)
+        assert receipt["state"] == "complete"
+        assert receipt["task_id"] == old
+        assert receipt["files"][0]["task_id"] == old
+        assert (
+            tmp_path / "pc" / round_id / status["transfer_id"] / "map.pgm"
+        ).read_bytes() == b"earlier"
+    finally:
+        process.terminate()
+        process.join(5)
