@@ -175,3 +175,44 @@ def test_known_history_survives_damage_and_missing_ledger_is_diagnostic(tmp_path
     with MappingProtocol(tmp_path, Worker, config_digest="fixture") as b:
         assert b.query(request_id=request)["recovery_state"] == "unknown"
         assert b.query(request_id=request)["reason_code"] == "RECOVERY_PENDING"
+
+
+def test_runtime_input_fault_stays_latched_until_explicit_round_retirement(tmp_path):
+    fault = None
+
+    class Worker:
+        def __init__(self, _):
+            pass
+
+        def close(self):
+            pass
+
+    with MappingProtocol(
+        tmp_path, Worker, config_digest="fixture", input_fault=lambda: fault
+    ) as b:
+        rid = uid()
+        b.mutate(
+            "start_round",
+            1,
+            uid(),
+            b.instance_id,
+            rid,
+            {"input_reference": "capture", "config_reference": "scan_only"},
+        )
+        wait(b, None, lambda s: s["active_round"]["phase"] == "mapping")
+        fault = "SCAN_INPUT_TIMEOUT"
+        assert b.query()["active_round"]["phase"] == "faulted"
+        fault = None
+        snapshot = b.query()
+        assert snapshot["active_round"]["reason_code"] == "SCAN_INPUT_TIMEOUT"
+        assert (
+            b.mutate(
+                "abandon_round",
+                1,
+                uid(),
+                b.instance_id,
+                rid,
+                {"reason": "confirmed fault"},
+            )["request"]["disposition"]
+            == "executed"
+        )

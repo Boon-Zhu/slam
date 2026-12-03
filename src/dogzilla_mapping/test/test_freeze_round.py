@@ -147,58 +147,99 @@ def test_accepted_task_freezes_owned_round_and_publishes_verified_map(tmp_path):
 def test_public_services_drive_real_round_and_save(tmp_path):
     from uuid import UUID, uuid4
 
-    from dogzilla_interfaces.srv import MappingMutation, MappingQuery
     from unique_identifier_msgs.msg import UUID as RosUUID
+
+    from dogzilla_interfaces.srv import MappingMutation, MappingQuery
 
     def ros_id(value):
         return RosUUID(uuid=list(UUID(value).bytes))
 
     prefix = get_package_prefix("dogzilla_mapping")
-    proc = subprocess.Popen([
-        f"{prefix}/lib/dogzilla_mapping/mapping_coordinator",
-        "--ros-args", "-p", f"store_directory:={tmp_path}",
-        "-p", "worker_timeout_s:=15.0",
-    ])
+    proc = subprocess.Popen(
+        [
+            f"{prefix}/lib/dogzilla_mapping/mapping_coordinator",
+            "--ros-args",
+            "-p",
+            f"store_directory:={tmp_path}",
+            "-p",
+            "worker_timeout_s:=15.0",
+        ]
+    )
     rclpy.init()
     peer = rclpy.create_node("mapping_public_test")
     try:
         query = peer.create_client(MappingQuery, "/mapping/query_state")
         start = peer.create_client(MappingMutation, "/mapping/start_round")
         finish = peer.create_client(MappingMutation, "/mapping/finish_and_save")
-        initial = json.loads(take_result(peer, query, MappingQuery.Request(protocol_version=1)).result_json)
+        initial = json.loads(
+            take_result(
+                peer, query, MappingQuery.Request(protocol_version=1)
+            ).result_json
+        )
         rid = str(uuid4())
 
         def mutate(client, parameters):
-            return json.loads(take_result(peer, client, MappingMutation.Request(
-                protocol_version=1, request_id=ros_id(str(uuid4())),
-                expected_instance_id=ros_id(initial["instance_id"]), round_id=ros_id(rid),
-                parameters_json=json.dumps(parameters)
-            )).result_json)
+            return json.loads(
+                take_result(
+                    peer,
+                    client,
+                    MappingMutation.Request(
+                        protocol_version=1,
+                        request_id=ros_id(str(uuid4())),
+                        expected_instance_id=ros_id(initial["instance_id"]),
+                        round_id=ros_id(rid),
+                        parameters_json=json.dumps(parameters),
+                    ),
+                ).result_json
+            )
 
-        result = mutate(start, {"input_reference":"capture", "config_reference":"scan_only"})
+        result = mutate(
+            start, {"input_reference": "capture", "config_reference": "scan_only"}
+        )
         assert result["request"]["disposition"] == "accepted"
 
         def ready():
-            state = json.loads(take_result(peer, query, MappingQuery.Request(protocol_version=1)).result_json)
+            state = json.loads(
+                take_result(
+                    peer, query, MappingQuery.Request(protocol_version=1)
+                ).result_json
+            )
             return state["active_round"]["phase"] == "mapping"
 
         wait_for(peer, ready)
-        names = [name for name, _ in peer.get_service_names_and_types()
-                 if name.startswith("/mapping/round_") and name.endswith("/trajectory_query")]
+        names = [
+            name
+            for name, _ in peer.get_service_names_and_types()
+            if name.startswith("/mapping/round_") and name.endswith("/trajectory_query")
+        ]
         assert len(names) == 1
         trajectory = peer.create_client(TrajectoryQuery, names[0])
         pub = peer.create_publisher(LaserScan, "/scan", 10)
         feed_until_mapped(peer, pub, trajectory)
-        receipt = mutate(finish, {"stop_ref":{"round_id":rid,
-            "motion_session_id":str(uuid4()),"command_id":str(uuid4()),
-            "receipt_reference":"axis-record","settled_reference":"onsite-record"}})
+        receipt = mutate(
+            finish,
+            {
+                "stop_ref": {
+                    "round_id": rid,
+                    "motion_session_id": str(uuid4()),
+                    "command_id": str(uuid4()),
+                    "receipt_reference": "axis-record",
+                    "settled_reference": "onsite-record",
+                }
+            },
+        )
         assert receipt["request"]["disposition"] == "accepted"
         task_id = receipt["request"]["task_id"]
 
         def terminal():
-            state = json.loads(take_result(peer, query, MappingQuery.Request(
-                protocol_version=1, task_id=ros_id(task_id))).result_json)
-            if state["task"]["state"] in ("accepted","running"):
+            state = json.loads(
+                take_result(
+                    peer,
+                    query,
+                    MappingQuery.Request(protocol_version=1, task_id=ros_id(task_id)),
+                ).result_json
+            )
+            if state["task"]["state"] in ("accepted", "running"):
                 return False
             assert state["task"]["state"] == "succeeded", state
             assert state["current"]["available"]
@@ -206,6 +247,31 @@ def test_public_services_drive_real_round_and_save(tmp_path):
             return True
 
         wait_for(peer, terminal)
+        # New round without a fresh valid scan must leave mapping, not stay
+        # falsely healthy just because the Cartographer process is alive.
+        rid = str(uuid4())
+        assert (
+            mutate(
+                start,
+                {"input_reference": "capture-next", "config_reference": "scan_only"},
+            )["request"]["disposition"]
+            == "accepted"
+        )
+
+        def scan_fault():
+            state = json.loads(
+                take_result(
+                    peer, query, MappingQuery.Request(protocol_version=1)
+                ).result_json
+            )
+            active = state["active_round"]
+            return (
+                active
+                and active["phase"] == "faulted"
+                and active["reason_code"] == "SCAN_INPUT_TIMEOUT"
+            )
+
+        wait_for(peer, scan_fault)
     finally:
         peer.destroy_node()
         rclpy.shutdown()

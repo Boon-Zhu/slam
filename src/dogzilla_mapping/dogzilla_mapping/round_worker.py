@@ -38,6 +38,7 @@ class RoundWorker:
         self.directory.mkdir(parents=True, exist_ok=False)
         self.namespace = "/mapping/round_" + uuid4().hex
         self.frozen = False
+        self.on_frozen = lambda: None
         self.native_hash: str | None = None
         self.native: Path | None = None
         self.context = Context()
@@ -133,6 +134,7 @@ class RoundWorker:
         if not self.frozen:
             self._trigger(self.freeze)
             self.frozen = True
+        self.on_frozen()
         # Preserve a damaged or partial file for diagnosis and serialize a new
         # generation from the same in-memory graph if a previous copy is lost.
         if (

@@ -35,10 +35,13 @@ class MappingProtocol:
         config_digest: str,
         candidate_version: str = "scan_only",
         export=build_bundle,
+        input_fault=lambda: None,
     ):
         self.root = root.resolve()
         self.factory = worker_factory
         self.config_digest = config_digest
+        self.input_fault = input_fault
+        self.file_cache = {}
         self.candidate_version = candidate_version
         self.worker = None
         self.guard = threading.RLock()
@@ -78,8 +81,12 @@ class MappingProtocol:
 
     def __exit__(self, *args):
         if self.store:
-            self.store.__exit__()
-        self._close_worker()
+            self.store.pool.shutdown(wait=True)
+        try:
+            self._close_worker()
+        finally:
+            if self.store:
+                self.store.__exit__()
 
     def _close_worker(self):
         worker, self.worker = self.worker, None
@@ -89,7 +96,18 @@ class MappingProtocol:
     def _source(self, round_id):
         if self.worker is None:
             raise RuntimeError("ROUND_SOURCE_LOST")
+        if hasattr(self.worker, "on_frozen"):
+            self.worker.on_frozen = lambda: self._native_stage(round_id)
         return self.worker.write_source(round_id)
+
+    def _native_stage(self, round_id):
+        assert self.store
+        with self.store.transaction() as db:
+            db.execute(
+                "UPDATE tasks SET phase='native_write' WHERE round_id=? AND state='running'",
+                (round_id,),
+            )
+            db.execute("UPDATE state SET revision=revision+1")
 
     def _can_retry(self, round_id):
         return self.worker is not None and self.worker.can_retry(round_id)
@@ -127,8 +145,37 @@ class MappingProtocol:
             "task_id": task_id,
         }
 
+    def _file_identity(self, path):
+        info = path.stat()
+        key = (
+            info.st_dev,
+            info.st_ino,
+            info.st_size,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+        )
+        cached = self.file_cache.get(path)
+        if cached is None or cached[0] != key:
+            checksum = digest(path)
+            after = path.stat()
+            if (
+                after.st_dev,
+                after.st_ino,
+                after.st_size,
+                after.st_mtime_ns,
+                after.st_ctime_ns,
+            ) != key:
+                raise OSError("artifact changed during checksum")
+            self.file_cache[path] = (key, checksum)
+        return info.st_size, self.file_cache[path][1]
+
     def _files(self, task):
-        if not task:
+        if not task or task["state"] in (
+            "accepted",
+            "running",
+            "unknown",
+            "reconciling",
+        ):
             return []
         directory = self.root / "bundles" / task["task_id"]
         expected = {}
@@ -149,7 +196,7 @@ class MappingProtocol:
             state, size, checksum = "missing", None, None
             try:
                 if path.is_file():
-                    size, checksum = path.stat().st_size, digest(path)
+                    size, checksum = self._file_identity(path)
                     wanted = (
                         task["manifest"] if kind == "manifest" else expected.get(name)
                     )
@@ -167,6 +214,27 @@ class MappingProtocol:
                     "digest": checksum,
                 }
             )
+        if task["state"] == "failed":
+            for path in sorted(
+                (self.root / "rounds" / task["round_id"]).glob("frozen*.pbstream")
+            ):
+                try:
+                    if not path.is_file():
+                        continue
+                    size, checksum = self._file_identity(path)
+                    entries.append(
+                        {
+                            "round_id": task["round_id"],
+                            "task_id": task["task_id"],
+                            "kind": "pbstream",
+                            "state": "available",
+                            "reference": str(path),
+                            "size": size,
+                            "digest": checksum,
+                        }
+                    )
+                except OSError:
+                    continue
         return entries
 
     def _task(self, db, row):
@@ -186,7 +254,7 @@ class MappingProtocol:
             "accepted_instance_id": row["accepted_instance"],
             "retry_of": row["retry_of"],
             "state": Task["state"],
-            "phase": "publication" if Task["state"] == "succeeded" else "finalizing",
+            "phase": row["phase"],
             "reason_code": Task["reason"],
             "detail": Task["reason"],
             "retryable": retryable,
@@ -195,8 +263,35 @@ class MappingProtocol:
             else ("RETRY_LIMIT_REACHED" if used >= 2 else "NOT_RETRYABLE"),
         }
 
+    def monitor(self):
+        with self.guard:
+            if not self.store:
+                return
+            try:
+                with self.store.transaction() as db:
+                    row = db.execute(
+                        "SELECT round_metadata.* FROM round_metadata JOIN state ON active_round=round_id WHERE phase='mapping' AND NOT EXISTS (SELECT 1 FROM tasks WHERE tasks.round_id=active_round)"
+                    ).fetchone()
+                    if not row:
+                        return
+                    process = getattr(self.worker, "process", None)
+                    fault = (
+                        "WORKER_EXITED"
+                        if process is not None and process.poll() is not None
+                        else self.input_fault()
+                    )
+                    if fault:
+                        db.execute(
+                            "UPDATE round_metadata SET phase='faulted',reason_code=? WHERE round_id=?",
+                            (fault, row["round_id"]),
+                        )
+                        db.execute("UPDATE state SET revision=revision+1")
+            except (sqlite3.Error, OSError):
+                return
+
     def query(self, protocol_version=1, request_id=None, task_id=None):
         with self.guard:
+            self.monitor()
             return self._query(protocol_version, request_id, task_id)
 
     def _query(self, version, request_id, task_id):
@@ -327,23 +422,34 @@ class MappingProtocol:
                             "SELECT * FROM tasks WHERE round_id=?", (active,)
                         ):
                             result["files"].extend(self._files(item))
-                    elif row:
-                        result["files"] = self._files(row)
+                    if row and (not active or row["round_id"] != active):
+                        result["files"].extend(self._files(row))
                     current = self.store._current(db)
                     if current:
                         committed = db.execute(
                             "SELECT * FROM tasks WHERE task_id=?", (current["task_id"],)
                         ).fetchone()
-                        available = True
+                        entries = self._files(committed)
+                        available = len(entries) == 4 and all(
+                            e["state"] == "available" for e in entries
+                        )
                         try:
-                            self.store._verify_committed(current)
-                        except (
-                            OSError,
-                            ValueError,
-                            KeyError,
-                            TypeError,
-                            OutcomeUnknown,
-                        ):
+                            manifest = json.loads(
+                                (
+                                    self.root
+                                    / "bundles"
+                                    / current["task_id"]
+                                    / "manifest.json"
+                                ).read_text()
+                            )
+                            available = (
+                                available
+                                and manifest["round_id"] == current["round_id"]
+                                and manifest["task_id"] == current["task_id"]
+                                and set(manifest["files"])
+                                == {"map.pbstream", "map.pgm", "map.yaml"}
+                            )
+                        except (OSError, ValueError, KeyError, TypeError):
                             available = False
                         result["current"] = {
                             "map_id": current["task_id"],
@@ -351,7 +457,7 @@ class MappingProtocol:
                             "task_id": current["task_id"],
                             "manifest_digest": current["manifest"],
                             "available": available,
-                            "files": self._files(committed),
+                            "files": entries,
                         }
                     if (request_id or task_id) and not (result["request"] or row):
                         result["reason_code"] = "NOT_FOUND"
@@ -374,6 +480,7 @@ class MappingProtocol:
         self, operation, version, request_id, expected_instance_id, round_id, parameters
     ):
         with self.guard:
+            self.monitor()
             return self._mutate(
                 operation,
                 version,
@@ -452,9 +559,11 @@ class MappingProtocol:
                             ).fetchone()
                         ):
                             reason = "ROUND_CONFLICT"
-                        elif parameters.get(
-                            "config_reference"
-                        ) != "scan_only" or not parameters.get("input_reference"):
+                        elif (
+                            parameters.get("config_reference") != "scan_only"
+                            or not isinstance(parameters.get("input_reference"), str)
+                            or not parameters.get("input_reference")
+                        ):
                             reason = "INVALID_PARAMETERS"
                         else:
                             db.execute("INSERT INTO rounds VALUES(?)", (round_id,))
