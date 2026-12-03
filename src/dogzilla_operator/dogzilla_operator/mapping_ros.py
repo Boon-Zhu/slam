@@ -25,8 +25,6 @@ class RosMapping:
         self.retry_ns = retry_ms * 1000000
         self.readers = {}
         self.results = {}
-        self.last = None
-        self.last_at = 0
         self.writes = {}
 
     def _query(self, key):
@@ -36,7 +34,7 @@ class RosMapping:
             if future.done():
                 del self.readers[key]
                 try:
-                    self.results[key] = (json.loads(future.result().result_json), now)
+                    self.results[key] = (json.loads(future.result().result_json), sent_at)
                 except (ValueError, RuntimeError, AttributeError):
                     pass
             elif now - sent_at >= self.status_ns:
@@ -60,14 +58,14 @@ class RosMapping:
             if future.done():
                 try:
                     result = json.loads(future.result().result_json)
-                    self.results[key] = (result, monotonic_ns())
+                    self.results[key] = (result, at)
                 except (ValueError, RuntimeError, AttributeError):
                     pass
                 del self.writes[key]
             elif monotonic_ns() - at >= self.status_ns:
                 client.remove_pending_request(future)
                 del self.writes[key]
-        if not all(client.service_is_ready() for client in self.clients.values()):
+        if not self.reader.service_is_ready() or not all(client.service_is_ready() for client in self.clients.values()):
             return None
         return self._query(NIL)
 

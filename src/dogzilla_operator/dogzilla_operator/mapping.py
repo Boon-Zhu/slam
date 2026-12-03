@@ -137,7 +137,14 @@ class MappingFlow:
         )
         for pending in self.pending():
             response = self.link.query(pending["request_id"])
-            if response and self._snapshot(response):
+            if (
+                response
+                and self.available
+                and self.snapshot
+                and response.get("protocol_version") == 1
+                and response.get("instance_id") == self.snapshot["instance_id"]
+                and response.get("status_revision", -1) <= self.snapshot["status_revision"]
+            ):
                 request = response.get("request")
                 if (
                     request
