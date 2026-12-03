@@ -9,6 +9,7 @@
   <exec_depend>rclpy</exec_depend>
   <exec_depend>rosidl_runtime_py</exec_depend>
   <exec_depend>dogzilla_interfaces</exec_depend>
+  <exec_depend>dogzilla_device_capture</exec_depend>
   <test_depend>python3-pytest</test_depend>
   <test_depend>ament_index_python</test_depend>
   <test_depend>dogzilla_device_motion</test_depend>
