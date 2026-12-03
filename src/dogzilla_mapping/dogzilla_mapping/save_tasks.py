@@ -32,11 +32,13 @@ class SaveTasks:
         can_retry: Callable[[str], bool] = lambda _: False,
         export: Callable[..., dict[str, Any]] = build_bundle,
         tolerate_current_damage: bool = False,
+        on_bundle_ready: Callable[[Path], None] = lambda _: None,
     ):
         self.root = root
         self.write_source = write_source
         self.can_retry = can_retry
         self.export = export
+        self.on_bundle_ready = on_bundle_ready
         self.instance_id = str(uuid4())
         root.mkdir(parents=True, exist_ok=True)
         self.owner = (root / "owner.lock").open("a+b")
@@ -308,6 +310,9 @@ class SaveTasks:
                 )
             else:
                 self.export(source, bundle, round_id=round_id, task_id=task_id)
+            # Finish data verification on the save worker, before the atomic
+            # publication becomes visible to query callbacks.
+            self.on_bundle_ready(bundle)
             self.set_phase(task_id, "publication")
             checksum = digest(bundle / "manifest.json")
         except Exception as exc:  # noqa: BLE001 -- isolate and record worker failures

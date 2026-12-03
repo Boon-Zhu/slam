@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -41,7 +42,12 @@ class MappingProtocol:
         self.factory = worker_factory
         self.config_digest = config_digest
         self.input_fault = input_fault
-        self.file_cache: dict[Path, tuple[tuple[int, ...], str]] = {}
+        self.file_cache: dict[Path, tuple[tuple[int, ...], str | None]] = {}
+        self.file_pending: dict[Path, tuple[tuple[int, ...], Future[str]]] = {}
+        self.file_lock = threading.Lock()
+        self.file_pool = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="map-health"
+        )
         self.candidate_version = candidate_version
         self.worker = None
         self.guard = threading.RLock()
@@ -58,6 +64,7 @@ class MappingProtocol:
                 can_retry=self._can_retry,
                 export=export,
                 tolerate_current_damage=True,
+                on_bundle_ready=self._prewarm_bundle,
             )
             self.instance_id = self.store.instance_id
             with self.store.transaction() as db:
@@ -111,8 +118,11 @@ class MappingProtocol:
         try:
             self._close_worker()
         finally:
-            if self.store:
-                self.store.__exit__()
+            try:
+                self.file_pool.shutdown(wait=True, cancel_futures=True)
+            finally:
+                if self.store:
+                    self.store.__exit__()
 
     def _close_worker(self):
         worker, self.worker = self.worker, None
@@ -171,29 +181,73 @@ class MappingProtocol:
             "task_id": task_id,
         }
 
-    def _file_identity(self, path):
+    @staticmethod
+    def _file_key(path: Path) -> tuple[int, ...]:
         info = path.stat()
-        key = (
+        return (
             info.st_dev,
             info.st_ino,
             info.st_size,
             info.st_mtime_ns,
             info.st_ctime_ns,
         )
-        cached = self.file_cache.get(path)
-        if cached is None or cached[0] != key:
-            checksum = digest(path)
-            after = path.stat()
-            if (
-                after.st_dev,
-                after.st_ino,
-                after.st_size,
-                after.st_mtime_ns,
-                after.st_ctime_ns,
-            ) != key:
-                raise OSError("artifact changed during checksum")
-            self.file_cache[path] = (key, checksum)
-        return info.st_size, self.file_cache[path][1]
+
+    def _verified_digest(self, path: Path, key: tuple[int, ...]) -> str:
+        # Never bind the digest of a replacement inode or a changing file to
+        # the old fingerprint.
+        if self._file_key(path) != key:
+            raise OSError("artifact changed before checksum")
+        checksum = digest(path)
+        if self._file_key(path) != key:
+            raise OSError("artifact changed during checksum")
+        return checksum
+
+    def _prewarm_bundle(self, directory: Path) -> None:
+        # This callback runs on the save worker. Verify identities again against
+        # the manifest, so publication has a ready cache rather than requiring
+        # the first status query to perform large file I/O.
+        manifest = directory / "manifest.json"
+        expected = json.loads(manifest.read_text())["files"]
+        verified = {}
+        for name in ("map.pbstream", "map.pgm", "map.yaml", "manifest.json"):
+            path = directory / name
+            key = self._file_key(path)
+            checksum = self._verified_digest(path, key)
+            if name != "manifest.json" and checksum != expected[name]:
+                raise ValueError("artifact changed before publication")
+            verified[path] = (key, checksum)
+        with self.file_lock:
+            self.file_cache.update(verified)
+
+    def _file_identity(self, path: Path) -> tuple[int, str | None]:
+        key = self._file_key(path)
+        with self.file_lock:
+            cached = self.file_cache.get(path)
+            if cached is not None and cached[0] == key:
+                if cached[1] is None:
+                    raise OSError("artifact checksum failed")
+                return key[2], cached[1]
+            pending = self.file_pending.get(path)
+            if pending is not None:
+                old_key, future = pending
+                if not future.done():
+                    return key[2], None
+                del self.file_pending[path]
+                if old_key == key:
+                    try:
+                        checksum = future.result()
+                    except OSError:
+                        self.file_cache[path] = (key, None)
+                        raise
+                    # The metadata may have changed between completion and
+                    # this read. Revalidate before exposing the reference.
+                    if self._file_key(path) == key:
+                        self.file_cache[path] = (key, checksum)
+                        return key[2], checksum
+                    return key[2], None
+            future = self.file_pool.submit(self._verified_digest, path, key)
+            self.file_pending[path] = (key, future)
+            return key[2], None
 
     def _files(self, task):
         if not task or task["state"] in (
@@ -226,7 +280,12 @@ class MappingProtocol:
                     wanted = (
                         task["manifest"] if kind == "manifest" else expected.get(name)
                     )
-                    state = "damaged" if wanted and wanted != checksum else "available"
+                    if checksum is None:
+                        state = "verifying"
+                    else:
+                        state = (
+                            "damaged" if wanted and wanted != checksum else "available"
+                        )
             except OSError:
                 state = "damaged"
             entries.append(
@@ -253,8 +312,10 @@ class MappingProtocol:
                             "round_id": task["round_id"],
                             "task_id": task["task_id"],
                             "kind": "pbstream",
-                            "state": "available",
-                            "reference": str(path),
+                            "state": "available"
+                            if checksum is not None
+                            else "verifying",
+                            "reference": str(path) if checksum is not None else None,
                             "size": size,
                             "digest": checksum,
                         }

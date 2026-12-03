@@ -329,6 +329,8 @@ class TransferCoordinator:
                     "task_id": identity["task_id"],
                     "round_id": round_id,
                 }
+                if row["state"] == "verifying":
+                    row.update(state="missing", detail="VERIFICATION_PENDING")
                 if row["state"] == "available":
                     path = Path(f["reference"])
                     if (

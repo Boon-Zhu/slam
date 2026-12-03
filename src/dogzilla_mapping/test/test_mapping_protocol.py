@@ -118,8 +118,14 @@ def test_save_retry_budget_and_historical_receipts(tmp_path):
         )
 
 
-def test_known_history_survives_damage_and_missing_ledger_is_diagnostic(tmp_path):
+def test_known_history_survives_damage_and_missing_ledger_is_diagnostic(
+    tmp_path, monkeypatch
+):
+    from threading import Event
+
     from test_save_tasks import export_fixture
+
+    from dogzilla_mapping import protocol
 
     class Worker:
         def __init__(self, _):
@@ -166,15 +172,38 @@ def test_known_history_survives_damage_and_missing_ledger_is_diagnostic(tmp_path
         state = wait(b, request, lambda s: s["task"]["state"] == "succeeded")
         task = state["task"]["task_id"]
         before = b.query()
-        (tmp_path / "bundles" / task / "map.pgm").write_text("damaged")
-        after = b.query(task_id=task)
-        assert after["status_revision"] > before["status_revision"]
-        assert b.query()["status_revision"] == after["status_revision"]
+        damaged = tmp_path / "bundles" / task / "map.pgm"
+        damaged.write_text("damaged")
+        entered, release = Event(), Event()
+        actual_digest = protocol.digest
+
+        def delayed_digest(path):
+            if path == damaged:
+                entered.set()
+                assert release.wait(2), "query blocked on checksum worker"
+            return actual_digest(path)
+
+        monkeypatch.setattr(protocol, "digest", delayed_digest)
+        try:
+            after = b.query(task_id=task)
+            assert after["status_revision"] > before["status_revision"]
+            assert entered.wait(2)
+            assert not after["current"]["available"]
+            assert after["current"]["files"][1]["state"] == "verifying"
+            assert after["current"]["files"][1]["reference"] is None
+            assert b.query()["status_revision"] == after["status_revision"]
+        finally:
+            release.set()
+        state = wait(
+            b, request, lambda s: s["current"]["files"][1]["state"] == "damaged"
+        )
+        assert state["status_revision"] > after["status_revision"]
     with MappingProtocol(tmp_path, Worker, config_digest="fixture") as b:
-        state = b.query(task_id=task)
+        state = wait(
+            b, request, lambda s: s["current"]["files"][1]["state"] == "damaged"
+        )
         assert state["task"]["state"] == "succeeded"
         assert not state["current"]["available"]
-        assert state["current"]["files"][1]["state"] == "damaged"
     (tmp_path / "tasks.db").rename(tmp_path / "lost.db")
     with MappingProtocol(tmp_path, Worker, config_digest="fixture") as b:
         assert b.query(request_id=request)["recovery_state"] == "unknown"
