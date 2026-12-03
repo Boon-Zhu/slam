@@ -233,3 +233,17 @@ def test_query_revision_is_shared_and_changes_only_with_authority(tmp_path):
         selected = b.query(request_id=request)
         assert selected["status_revision"] == after["status_revision"]
         assert selected["request"]["disposition"] == "rejected"
+
+
+def test_lost_request_table_does_not_reuse_continuity(tmp_path):
+    import sqlite3
+
+    with MappingProtocol(tmp_path, lambda _: None, config_digest="fixture") as b:
+        request = uid()
+        b.mutate("abandon_round", 1, request, b.instance_id, uid(), {"reason": "test"})
+        assert b.query(request_id=request)["request"]["disposition"] == "rejected"
+    with sqlite3.connect(tmp_path / "tasks.db") as db:
+        db.execute("DROP TABLE requests")
+    with MappingProtocol(tmp_path, lambda _: None, config_digest="fixture") as b:
+        assert b.query(request_id=request)["recovery_state"] == "unknown"
+        assert b.query(request_id=request)["reason_code"] == "RECOVERY_PENDING"

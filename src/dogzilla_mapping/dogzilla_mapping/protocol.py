@@ -61,15 +61,30 @@ class MappingProtocol:
             )
             self.instance_id = self.store.instance_id
             with self.store.transaction() as db:
+                tables = {
+                    row[0]
+                    for row in db.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    )
+                }
+                if (
+                    "protocol_identity" in tables
+                    and not {"requests", "round_metadata"} <= tables
+                ):
+                    raise OutcomeUnknown("PROTOCOL_LEDGER_INCOMPLETE")
                 db.execute("""CREATE TABLE IF NOT EXISTS protocol_identity(
                     id INTEGER PRIMARY KEY CHECK(id=1), ledger_id TEXT NOT NULL)""")
-                db.execute(
-                    "INSERT OR IGNORE INTO protocol_identity VALUES(1,?)",
-                    (str(uuid4()),),
-                )
-                self.ledger_id = db.execute(
+                if "protocol_identity" not in tables:
+                    db.execute(
+                        "INSERT INTO protocol_identity VALUES(1,?)",
+                        (str(uuid4()),),
+                    )
+                identity = db.execute(
                     "SELECT ledger_id FROM protocol_identity"
-                ).fetchone()[0]
+                ).fetchone()
+                if not identity or not canonical_uuid(identity[0]):
+                    raise OutcomeUnknown("PROTOCOL_LEDGER_ID_INVALID")
+                self.ledger_id = identity[0]
                 db.execute("""CREATE TABLE IF NOT EXISTS requests(
                     request_id TEXT PRIMARY KEY, payload TEXT NOT NULL,
                     operation TEXT NOT NULL, round_id TEXT NOT NULL,
