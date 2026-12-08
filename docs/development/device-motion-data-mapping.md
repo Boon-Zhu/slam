@@ -27,3 +27,21 @@
 - **评估融合**，明确需要的来源、最低有效频率、允许的间隔/延迟、单位、坐标系、标定与时序证据，再交 A 补同过程数据。动态反馈恢复后，保留禁用与启用融合的对照实验。
 
 交 D 的最小结果包括轮次与 manifest、时间/TF 配置、候选版本及输入依赖、整轮与分段结果、地图保存验证记录，以及预计需要的补采。对应工作见[模块研究事项](../architecture/interface-baseline-decisions.md#9-发布与记录状态)中的 #6、#7。
+
+## 本地在线最终化与保存任务
+
+`dogzilla_mapping` 使用 ROS 2 Humble 和未修改的 Cartographer 2D 库。已安装 Cartographer 开发依赖的环境可执行以下无硬件验证：
+
+```bash
+source /opt/ros/humble/setup.bash
+colcon build --packages-select dogzilla_mapping
+source install/setup.bash
+colcon test --packages-select dogzilla_mapping --return-code-on-test-failure
+colcon test-result --verbose
+```
+
+B 的 `RoundWorker` 为每一轮启动独立命名空间的 `mapping_round` 进程，接收 `/scan` 和 TF。B 内部的 `freeze` 与扫描回调由同一执行器串行处理，停止接收该轮输入后调用上游 `FinishAllTrajectories`、`RunFinalOptimization`。完成后保留内存成果；`write_frozen` 写入失败可在同一存活实例重试。等待超时的调用方保留结果待核查，算法没有有效轨迹时拒绝保存。
+
+`SaveTasks` 在 SQLite 中持久化受理，再由独立工作线程写不可变的尝试目录。每次尝试在新进程中读回原生地图，并从该文件生成可迁移的 PGM/YAML，检查像素数、YAML 引用和哈希。当前地图引用和任务成功回执在同一次数据库事务提交。查询支持原请求或任务 ID。重启核查账本与已提交清单，提交前中断留下的目录用于排查。每次明确重试需要同轮前次失败任务及新的停止凭据。
+
+这些接口在 B 内部使用。正式 B/D 传输及 QoS 由 #16 确认。Pi 资源、写盘时延和断电恢复按现场结果验收。

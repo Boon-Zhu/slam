@@ -777,6 +777,14 @@ def main(args: list[str] | None = None) -> None:
         "--root", type=Path, required=True, help="宿主持久挂载的固定采集根目录"
     )
     sub = parser.add_subparsers(dest="command", required=True)
+    observer = sub.add_parser(
+        "observe", help="只订阅已启动的正式链，SIGINT 后检查并封存"
+    )
+    observer.add_argument("--round-id", required=True)
+    observer.add_argument("--minimum-free-bytes", type=int, required=True)
+    observer.add_argument("--discovery-s", type=float, required=True)
+    observer.add_argument("--stale-after-s", type=float, required=True)
+    observer.add_argument("--synthetic", action="store_true")
     prepare = sub.add_parser("prepare")
     prepare.add_argument("--config", type=Path, required=True)
     prepare.add_argument(
@@ -798,7 +806,18 @@ def main(args: list[str] | None = None) -> None:
         if options.command == "_supervise":
             Supervisor(root / "current").run()
             return
-        if options.command == "prepare":
+        if options.command == "observe":
+            from .formal_round import observe
+
+            result = observe(
+                root,
+                options.round_id,
+                options.minimum_free_bytes,
+                options.discovery_s,
+                options.stale_after_s,
+                options.synthetic,
+            )
+        elif options.command == "prepare":
             result = prepare_round(
                 root, options.config, options.mode, options.synthetic
             )

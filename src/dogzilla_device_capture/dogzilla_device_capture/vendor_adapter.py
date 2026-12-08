@@ -67,6 +67,8 @@ class Vendor(Protocol):
     def read_yaw(self) -> object: ...
     def read_imu_raw(self) -> object: ...
     def move_x(self, value: int) -> None: ...
+    def move_y(self, value: int) -> None: ...
+    def mark_time(self, value: int) -> None: ...
     def turn(self, value: int) -> None: ...
     def stop(self) -> None: ...
 
@@ -93,6 +95,7 @@ class SerialTrace:
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self.port = port
+        self.query_fd: int | None = None
         self.monotonic_ns = monotonic_ns
         self.sleep = sleep
         self.chunks: list[SerialChunk] = []
@@ -133,7 +136,15 @@ class SerialTrace:
         payload = bytes(data)
         self._record("write_request", payload)
         try:
-            written = self.port.write(payload)
+            if self.query_fd is None:
+                written = self.port.write(payload)
+            else:
+                # A full nonblocking tty returns EAGAIN; pySerial can retry it
+                # inside write(), leaving the motion worker unable to cancel.
+                try:
+                    written = os.write(self.query_fd, payload)
+                except BlockingIOError:
+                    written = 0
         except Exception:
             self._record("write_failed_unknown_count", payload)
             raise
@@ -144,16 +155,28 @@ class SerialTrace:
             raise OSError(f"short_serial_write:{written}/{len(payload)}")
         return written
 
+    def read_available(self, size: int) -> bytes:
+        if self.query_fd is None:
+            return self.port.read(size)
+        try:
+            return os.read(self.query_fd, size)
+        except BlockingIOError:
+            return b""
+
     def read(self, size: int = 1) -> bytes:
         self._check()
-        data = self.port.read(size)
+        data = self.read_available(size)
         self._record("read", data)
         self._check()
         return data
 
     def read_all(self) -> bytes:
         self._check()
-        data = self.port.read_all()
+        data = (
+            self.port.read_all()
+            if self.query_fd is None
+            else self.read_available(self.port.inWaiting())
+        )
         self._record("read_all_discard", data)
         self._check()
         return data
@@ -162,7 +185,7 @@ class SerialTrace:
         self._check()
         # Drain a bounded snapshot instead of losing bytes in tcflush. Bytes
         # arriving afterwards remain available and frame validation sees them.
-        data = self.port.read(self.port.inWaiting())
+        data = self.read_available(self.port.inWaiting())
         self._record("flush_input_discard", data)
         self._check()
 
@@ -170,7 +193,7 @@ class SerialTrace:
         self._check()
         count = self.port.inWaiting()
         if count == 0:
-            self.sleep(0.001)
+            self.sleep(0.001 if self.query_fd is None else 0)
             self._check()
         return count
 
@@ -311,6 +334,18 @@ class VendorAdapter:
                     resolved.add(address)
         return resolved
 
+    def query_nonblocking(self, method: str, interrupt: Callable[[], bool]) -> Feedback:
+        """Query on the motion owner's nonblocking POSIX tty without changing axis-write policy."""
+        self._check_owner()
+        fd = self._trace.fileno()
+        if os.get_blocking(fd):
+            raise DeviceError("feedback_requires_nonblocking_tty")
+        self._trace.query_fd = fd
+        try:
+            return self.query(method, interrupt)
+        finally:
+            self._trace.query_fd = None
+
     def query(self, method: str, interrupt: Callable[[], bool]) -> Feedback:
         self._check_owner()
         if method not in QUERY_ADDRESSES:
@@ -328,7 +363,7 @@ class VendorAdapter:
         if address in self._pending_addresses:
             try:
                 self._trace._check()
-                data = self._trace.port.read(self._trace.port.inWaiting())
+                data = self._trace.read_available(self._trace.port.inWaiting())
                 self._trace._record("late_read", data)
                 frames = self._received_frames(tuple(self._trace.chunks))
                 resolved = self._consume_pending(frames)
@@ -443,6 +478,29 @@ class VendorAdapter:
                 f"command_error:{type(exc).__name__}:{exc}", tuple(self._trace.chunks)
             ) from exc
         return tuple(self._trace.chunks)
+
+    def write_axis(self, axis: str, value: int) -> tuple[SerialChunk, ...]:
+        """One vendor call, preserving the request and serial write count."""
+        limits = {
+            "x": (-20, 20),
+            "y": (-18, 18),
+            "mark_time": (0, 35),
+            "turn": (-70, 70),
+        }
+        if (
+            axis not in limits
+            or type(value) is not int
+            or not limits[axis][0] <= value <= limits[axis][1]
+            or (axis == "mark_time" and 0 < value < 10)
+        ):
+            raise ValueError("invalid_motion_axis")
+        method = {
+            "x": self._vendor.move_x,
+            "y": self._vendor.move_y,
+            "mark_time": self._vendor.mark_time,
+            "turn": self._vendor.turn,
+        }[axis]
+        return self._command(lambda: method(value))
 
     def move(self, action: str, magnitude: int) -> tuple[SerialChunk, ...]:
         if type(magnitude) is not int:
